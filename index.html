@@ -558,8 +558,42 @@ async function createFullBackupSnapshot(label) {
 }
 
 /* 通用操作 */
+function isChapterInDeletedBook(ch) {
+  if (!ch) return true;
+  const bk = (db.books || []).find(b => b.id === ch.bookId);
+  return !bk || !!bk.deleted;
+}
 function currentChapter() {
-  return state.activeChapterId ? db.chapters.find(c => c.id === state.activeChapterId && !c.deleted) : null;
+  if (!state.activeChapterId) return null;
+  const c = db.chapters.find(x => x.id === state.activeChapterId && !x.deleted);
+  if (!c || isChapterInDeletedBook(c)) return null;
+  return c;
+}
+// 清理指向回收站书籍/已删章节的残留指针与标签，自动落到在架书籍和有效章节
+function sanitizeActiveSelection() {
+  if (!db) return;
+  ui.tabs = (ui.tabs || []).filter(k => !k.startsWith('ch:') || !!tabInfo(k));
+  const curBk = db.books.find(b => b.id === state.activeBookId && !b.deleted);
+  if (!curBk) { const nb = activeBook(); state.activeBookId = nb ? nb.id : null; }
+  const curCh = currentChapter();
+  if (!curCh) {
+    const first = orderedChapters(state.activeBookId)[0];
+    if (first) {
+      openChapterTab(first.id);
+    } else {
+      state.activeChapterId = null;
+      if (ui.activeTab && ui.activeTab.startsWith('ch:')) ui.activeTab = 'v:dashboard';
+      if (!ui.activeTab || !ui.activeTab.startsWith('v:')) ui.activeTab = 'v:dashboard';
+      ui.view = ui.activeTab.slice(2) || 'dashboard';
+    }
+  } else if (ui.activeTab && ui.activeTab.startsWith('ch:') && ui.activeTab !== 'ch:' + curCh.id) {
+    // 若当前标签不是有效章节标签，对齐到当前章节，避免标签与正文不一致
+    if (!ui.tabs.includes('ch:' + curCh.id)) ui.tabs.push('ch:' + curCh.id);
+    ui.activeTab = 'ch:' + curCh.id;
+    ui.view = 'chapter';
+  } else if (ui.activeTab && ui.activeTab.startsWith('ch:') && !ui.tabs.includes(ui.activeTab)) {
+    ui.tabs.push(ui.activeTab);
+  }
 }
 function ensureFirstChapterOpen() {
   const chs = orderedChapters(state.activeBookId || (activeBook() && activeBook().id));
@@ -567,6 +601,9 @@ function ensureFirstChapterOpen() {
   if (chs[0]) { state.activeChapterId = chs[0].id; openChapterTab(chs[0].id); }
 }
 function openChapterTab(chId) {
+  const ch = (db.chapters || []).find(c => c.id === chId && !c.deleted);
+  if (!ch || isChapterInDeletedBook(ch)) return;
+  state.activeBookId = ch.bookId;
   if (!ui.tabs.includes('ch:' + chId)) ui.tabs.push('ch:' + chId);
   ui.activeTab = 'ch:' + chId;
   state.activeChapterId = chId;
@@ -583,8 +620,9 @@ function openViewTab(view, label) {
 }
 function tabInfo(key) {
   if (key.startsWith('ch:')) {
-    const ch = db.chapters.find(c => c.id === key.slice(3));
-    return ch ? { title: ch.title || '未命名章节', kind: 'chapter', id: ch.id } : null;
+    const ch = db.chapters.find(c => c.id === key.slice(3) && !c.deleted);
+    if (!ch || isChapterInDeletedBook(ch)) return null;
+    return { title: ch.title || '未命名章节', kind: 'chapter', id: ch.id };
   }
   const v = key.slice(2);
   return { title: VIEW_TITLES[v] || '工作台', kind: 'view', id: v };
@@ -4640,6 +4678,7 @@ function renderStatusbar() {
 }
 function renderAll() {
   if (!db) return;
+  sanitizeActiveSelection();
   const active = document.activeElement;
   if (active && (active.id === 'ch-content-inp' || active.id === 'ch-title-inp')) { /* capture below */ }
   renderBookSelect();
@@ -4654,6 +4693,7 @@ function renderAll() {
 }
 function refreshAfterExternalSync() {
   if (!db || locked) return;
+  sanitizeActiveSelection();
   const ta = document.getElementById('ch-content-inp');
   const editingHere = ta && document.activeElement === ta;
   if (editingHere) {
