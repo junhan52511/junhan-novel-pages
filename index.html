@@ -1477,18 +1477,523 @@ function openConnectPackModal() {
 
 
 
+/* ==== module: ai_tools_ext.js ==== */
+/* ================= AI 扩展工具包（跨书/开书导演/批量校对/搜索体检/导航） ================= */
+/* 说明：本文件只声明函数与函数内运行时逻辑，不依赖顶层执行顺序，由 ai_agent.js 在运行时调用。 */
+
+const EXT_IMMEDIATE_TOOL_NAMES = ['list_all_books', 'switch_book', 'open_chapter', 'open_workbench_view', 'read_chapters_batch', 'search_in_book', 'get_foreshadow_list', 'get_notes_list', 'get_manuscript_health'];
+const EXT_WRITE_TOOL_NAMES = ['create_book', 'update_book_info', 'delete_book', 'delete_chapters', 'apply_proofread_fixes', 'replace_text_in_book', 'upsert_foreshadow'];
+
+function stripSchemaDescriptions(node) {
+  if (Array.isArray(node)) return node.map(stripSchemaDescriptions);
+  if (!node || typeof node !== 'object') return node;
+  const out = {};
+  for (const k of Object.keys(node)) { if (k === 'description') continue; out[k] = stripSchemaDescriptions(node[k]); }
+  return out;
+}
+function toolArgError(msg) { const e = new Error(msg); e.isToolArgError = true; return e; }
+
+function isExtraImmediateTool(name) { return EXT_IMMEDIATE_TOOL_NAMES.indexOf(name) !== -1; }
+function isExtraWriteTool(name) { return EXT_WRITE_TOOL_NAMES.indexOf(name) !== -1; }
+
+function getExtraToolSchemas() {
+  return [
+    { type: 'function', function: { name: 'list_all_books', description: '读取书库里的全部书籍清单（每本书的书名、简介、题材、章节数、总字数、是否当前打开）。用户说新建书/切换书/整理某本书但你不确定书名时先调它。', parameters: { type: 'object', properties: {} } } },
+    { type: 'function', function: { name: 'switch_book', description: '把当前工作台界面切换打开到指定的一本书（立即生效，仅切换查看的书，不改书稿数据）。', parameters: { type: 'object', properties: {
+      bookTitle: { type: 'string', description: '要切换打开的书名（支持部分书名匹配）' }, view: { type: 'string', description: '可选：切书后打开的工作台页面，如 outline(全书大纲)、choutline(细纲总表)、characters(人物卡)、dashboard(作品总览)，不填则打开第一章' }
+    }, required: ['bookTitle'] } } },
+    { type: 'function', function: { name: 'open_chapter', description: '帮用户把指定章节打开到编辑器里给他看（立即跳转界面，不改内容）。用户说“打开第X章看看”“跳到某章”时用它。', parameters: { type: 'object', properties: {
+      chapterIndex: { type: 'integer', description: '章序号（第1章=1）' }, chapterTitle: { type: 'string', description: '按标题关键字找章' }, chapterId: { type: 'string' }, bookTitle: { type: 'string', description: '可选，在哪本书里找；不填在全书库和当前书里找' }
+    } } } },
+    { type: 'function', function: { name: 'open_workbench_view', description: '打开工作台的某个功能页面给用户看（如全书大纲 outline、细纲总表 choutline、人物卡 characters、伏笔追踪 foreshadow、文字校对 proofread、时光机 timemachine、回收站 recycle、接口设置 settings）。', parameters: { type: 'object', properties: {
+      view: { type: 'string', description: '页面标识或中文名，如 outline / choutline / characters / world / foreshadow / proofread / stats / search / timemachine / backup / settings' }, bookTitle: { type: 'string', description: '可选，先切到某本书再打开该页' }
+    }, required: ['view'] } } },
+    { type: 'function', function: { name: 'read_chapters_batch', description: '一次连续读取多章的正文和细纲（审阅、润色多章、跨章检查剧情时用，最多一次10章）。', parameters: { type: 'object', properties: {
+      chapterIndexes: { type: 'array', items: { type: 'integer' }, description: '要读的章序号数组，如 [1,2,3]' }, startChapter: { type: 'integer', description: '起始章序号（配合 endChapter 读一个区间）' }, endChapter: { type: 'integer' }, bookTitle: { type: 'string', description: '可选，默认当前书' }
+    } } } },
+    { type: 'function', function: { name: 'search_in_book', description: '在书里全文搜索关键词（正文、细纲、标题、人物卡、世界观、伏笔），返回出现位置和上下文片段，用来查证“某设定/道具/人名在哪章出现过”。', parameters: { type: 'object', properties: {
+      keyword: { type: 'string', description: '要搜索的关键词（人名、道具、台词、设定等）' }, bookTitle: { type: 'string' }
+    }, required: ['keyword'] } } },
+    { type: 'function', function: { name: 'get_foreshadow_list', description: '读取伏笔追踪表里的全部伏笔（埋设章节、计划回收章节、状态、备注）。', parameters: { type: 'object', properties: { bookTitle: { type: 'string' } } } } },
+    { type: 'function', function: { name: 'get_notes_list', description: '读取当前书（或指定书）的灵感便签内容。', parameters: { type: 'object', properties: { bookTitle: { type: 'string' } } } } },
+    { type: 'function', function: { name: 'get_manuscript_health', description: '本地免费生成全书体检数据：各章字数偏少、有正文缺细纲、重名章节、人物卡角色在正文中出现次数与最后出现章节、未回收伏笔清单（用于人设/伏笔一致性审阅，0 token 本地计算）。', parameters: { type: 'object', properties: { bookTitle: { type: 'string' } } } } },
+
+    { type: 'function', function: { name: 'create_book', description: '在书库里新建一本书（预览确认后生效，自动建第一卷和第1章占位，执行后可自动切到新书）。用户说“新开一本书/建一本书”必须用它，不要说自己做不到！若在同一轮里紧接着给这本新书填大纲/分卷/细纲/人物，直接接着调用对应写入工具即可，后续未传 bookTitle 的写入会自动归入这本刚建的新书。', parameters: { type: 'object', properties: {
+      title: { type: 'string', description: '新书名（必填，用户没给时可先问用户或起一个贴切的并说明）' },
+      desc: { type: 'string', description: '书籍简介/一句话介绍' }, genre: { type: 'string', description: '题材，如 末世/玄幻/悬疑/都市' }, tags: { type: 'string', description: '标签，逗号分隔' },
+      goalWords: { type: 'integer', description: '目标总字数，默认10万字' },
+      autoOpen: { type: 'boolean', description: '确认执行后是否自动切换打开这本新书，默认 true' }
+    }, required: ['title'] } } },
+    { type: 'function', function: { name: 'update_book_info', description: '修改某本书的书籍资料：改名、改简介、改题材标签、改目标字数（预览确认后生效）。', parameters: { type: 'object', properties: {
+      bookTitle: { type: 'string', description: '要修改哪本书（不填默认当前书；刚 create_book 的新书可省略）' },
+      newTitle: { type: 'string', description: '新书名（不改名不传）' }, desc: { type: 'string', description: '书籍简介（不改不传）' }, genre: { type: 'string' }, tags: { type: 'string' }, goalWords: { type: 'integer' }
+    } } } },
+    { type: 'function', function: { name: 'delete_book', description: '删除（移入回收站，可还原）指定的一整本书。必须明确传 bookTitle，防止误删当前书；预览确认后才生效。', parameters: { type: 'object', properties: {
+      bookTitle: { type: 'string', description: '必填：要删除的书的准确书名' }
+    }, required: ['bookTitle'] } } },
+    { type: 'function', function: { name: 'delete_chapters', description: '删除（移入回收站，可还原）指定的一章或多章（预览确认后生效，可撤回还原）。', parameters: { type: 'object', properties: {
+      bookTitle: { type: 'string', description: '可选，在哪本书里删（默认当前书/刚建的新书）' },
+      chapterIndexes: { type: 'array', items: { type: 'integer' }, description: '要删的章序号数组，如 [3,4]' },
+      chapterIndex: { type: 'integer', description: '只删一章时的章序号' },
+      chapterIds: { type: 'array', items: { type: 'string' } }
+    } } } },
+    { type: 'function', function: { name: 'apply_proofread_fixes', description: '用本地校对引擎批量修复错别字、重复叠字、中文标点错误（默认只修高置信度的错别字+叠字，不动剧情句式；执行时自动重新扫描最新正文并逐章备份）。用户说“帮我把错别字改了/一键校对修正”必须用它，不要自己编造替换。', parameters: { type: 'object', properties: {
+      bookTitle: { type: 'string', description: '可选，默认当前书' },
+      chapterIndex: { type: 'integer', description: '只修某一章时传章序号；不传默认整本书' },
+      currentOnly: { type: 'boolean', description: 'true 表示只修当前打开的章节' },
+      types: { type: 'array', items: { type: 'string', enum: ['错别字', '重复字词', '标点格式', '敏感词'] }, description: '默认 ["错别字","重复字词"]。用户明确要求连标点一起修时可加 "标点格式"' }
+    } } } },
+    { type: 'function', function: { name: 'replace_text_in_book', description: '在章节正文里批量查找替换固定词语（如给角色改名“林辰”→“林晨”、替换某个写错的专有名词），可选同步改人物卡名字。预览确认后执行并逐章备份。', parameters: { type: 'object', properties: {
+      bookTitle: { type: 'string', description: '可选，默认当前书' }, find: { type: 'string', description: '要被替换的原词（精确匹配）' }, replace: { type: 'string', description: '替换成的新词（可为空字符串表示删除该词）' },
+      chapterIndex: { type: 'integer', description: '只在某一章里替换时传章序号，不填则整本书' },
+      includeOutline: { type: 'boolean', description: 'true 时连本章细纲里的该词一起替换，默认只改正文' },
+      renameCharacterCard: { type: 'boolean', description: '给人物改名时传 true，会同步更新同名人物卡的名字与别名' }
+    }, required: ['find', 'replace'] } } },
+    { type: 'function', function: { name: 'upsert_foreshadow', description: '新增或更新一条伏笔追踪记录（伏笔内容、埋设章、预计回收章、状态、备注），帮用户管理“挖坑与填坑”。', parameters: { type: 'object', properties: {
+      bookTitle: { type: 'string' }, id: { type: 'string', description: '更新已有伏笔时传其 id（可先调 get_foreshadow_list）' },
+      content: { type: 'string', description: '伏笔内容描述' },
+      plantChapterIndex: { type: 'integer', description: '埋设章的序号（第几章）' },
+      planChapterLabel: { type: 'string', description: '计划在哪一章/哪一卷回收，如“第30章”' },
+      status: { type: 'string', enum: ['unplanted', 'planted', 'resolved'], description: 'unplanted待埋设 / planted已埋未回收 / resolved已回收' },
+      note: { type: 'string' }
+    }, required: ['content'] } } }
+  ];
+}
+
+function aiAllBooks() { return visibleItems(db.books); }
+function aiFindBookByRef(ref) {
+  const s = String(ref || '').trim();
+  if (!s) return { book: null };
+  const all = aiAllBooks();
+  let b = all.find(x => x.id === s) || all.find(x => x.title === s);
+  if (b) return { book: b };
+  const matches = all.filter(x => x.title.includes(s) || (s.length >= 2 && s.includes(x.title)));
+  if (matches.length === 1) return { book: matches[0] };
+  if (matches.length > 1) return { book: null, error: `书名「${s}」匹配到多本书（${matches.map(x => '《' + x.title + '》').join('、')}），请写完整书名` };
+  return { book: null, error: `书库里找不到《${s}》这本书（可先调 list_all_books 看书库真实书名）` };
+}
+function aiResolveBookForRead(args) {
+  args = args || {};
+  if (args.bookTitle) {
+    const r = aiFindBookByRef(args.bookTitle);
+    if (r.error) return { error: r.error };
+    return { book: r.book };
+  }
+  const b = activeBook();
+  if (!b) return { error: '当前没有打开的书，请传 bookTitle 或用 list_all_books 看书库列表' };
+  return { book: b };
+}
+// 写工具统一目标解析：显式 bookTitle > 本轮刚排队的 create_book > 当前打开书。绝不把找不到的书静默写进当前书！
+function aiResolveWriteTarget(args, writeCtx) {
+  args = args || {}; writeCtx = writeCtx || { createdBooks: [] };
+  const ref = String(args.bookTitle || args.bookId || args.targetBook || '').trim();
+  const created = writeCtx.createdBooks || [];
+  if (ref) {
+    const cb = created.find(c => c.title === ref || c.bookId === ref) || created.find(c => c.title.includes(ref) || ref.includes(c.title));
+    if (cb) return { bookId: cb.bookId, bookTitle: cb.title, pendingNew: true };
+    const r = aiFindBookByRef(ref);
+    if (!r.book) throw toolArgError('找不到目标书籍：' + (r.error || ref) + '。未写入任何书。若刚 create_book 新建，可传它的书名 bookTitle；若用户想建一本还不存在的新书，先调 create_book。');
+    return { bookId: r.book.id, bookTitle: r.book.title, pendingNew: false };
+  }
+  if (writeCtx && writeCtx.lastCreatedBookId) return { bookId: writeCtx.lastCreatedBookId, bookTitle: writeCtx.lastCreatedBookTitle || '新建的书', pendingNew: true };
+  const b = activeBook();
+  if (!b) throw toolArgError('当前没有已打开的书，请在工具参数里指定 bookTitle');
+  return { bookId: b.id, bookTitle: b.title, pendingNew: false };
+}
+function aiExistingBookForWrite(bookId) {
+  const b = (db.books || []).find(x => x.id === bookId && !x.deleted);
+  if (!b) throw new Error('目标书籍不存在（或“新建书籍”那一项在确认预览里没有勾选），已跳过这条写入以保护数据');
+  return b;
+}
+
+function safeSwitchActiveBook(bookId, preferredView) {
+  const bk = (db.books || []).find(x => x.id === bookId && !x.deleted);
+  if (!bk) return;
+  if (typeof captureEditorToDB === 'function') { try { captureEditorToDB(); } catch (e) {} }
+  state.activeBookId = bk.id;
+  state.activeChapterId = null;
+  // 注意：不重置 ui.aiConvId，保证用户在切换书之后还能看到刚才这段 AI 对话
+  if (preferredView && typeof VIEW_TITLES !== 'undefined' && VIEW_TITLES[preferredView]) {
+    openViewTab(preferredView);
+    if (preferredView === 'proofread' && typeof runProofreadAllInBook === 'function') runProofreadAllInBook(false);
+  } else {
+    const first = orderedChapters(bk.id)[0];
+    if (first) { openChapterTab(first.id); } else { ui.view = 'dashboard'; ui.activeTab = 'v:dashboard'; if (!ui.tabs.includes('v:dashboard')) ui.tabs.push('v:dashboard'); }
+  }
+  if (typeof saveUiLocal === 'function') saveUiLocal();
+}
+
+function runExtraImmediateTool(name, args, execCtx) {
+  args = args || {};
+  if (name === 'list_all_books') {
+    const curId = state.activeBookId;
+    return aiAllBooks().map(b => ({ bookId: b.id, title: b.title, desc: (b.desc || '').slice(0, 80), genre: b.genre || '', chapterCount: orderedChapters(b.id).length, totalWords: bookWordCount(b.id), isCurrent: b.id === curId }));
+  }
+  if (name === 'switch_book') {
+    if (!args.bookTitle) return { error: '请提供 bookTitle 要切换到哪本书' };
+    const r = aiFindBookByRef(args.bookTitle);
+    if (!r.book) return { error: r.error };
+    safeSwitchActiveBook(r.book.id, args.view || '');
+    renderAll();
+    return { ok: true, switchedToBook: r.book.title, bookId: r.book.id, chapterCount: orderedChapters(r.book.id).length, note: '界面已切到《' + r.book.title + '》。接下来若写入工具不填 bookTitle，将作用于这本当前书。' };
+  }
+  if (name === 'open_chapter') {
+    let bk = null;
+    if (args.bookTitle) { const r = aiFindBookByRef(args.bookTitle); if (r.error) return { error: r.error }; bk = r.book; }
+    let ch = null;
+    if (args.chapterId) { ch = db.chapters.find(c => c.id === args.chapterId && !c.deleted); if (ch && !bk) bk = db.books.find(b => b.id === ch.bookId); }
+    if (!bk) bk = activeBook();
+    if (!bk) return { error: '当前没有打开的书，请传 bookTitle' };
+    const list = orderedChapters(bk.id);
+    if (!ch && args.chapterIndex) ch = list[Number(args.chapterIndex) - 1] || null;
+    if (!ch && args.chapterTitle) { const kw = String(args.chapterTitle).trim(); ch = list.find(c => c.title === kw) || list.find(c => c.title.includes(kw)) || null; }
+    if (!ch) return { error: `在《${bk.title}》里没有找到该章节（共 ${list.length} 章，可用 chapterIndex 或更准确的 chapterTitle）` };
+    state.activeBookId = bk.id;
+    if (args.view && typeof VIEW_TITLES !== 'undefined' && VIEW_TITLES[args.view]) { openViewTab(args.view); }
+    else openChapterTab(ch.id);
+    saveUiLocal(); renderAll();
+    return { ok: true, book: bk.title, openedChapter: ch.title, chapterIndex: list.indexOf(ch) + 1, words: chWords(ch.content), note: '已在用户屏幕上打开这一章' };
+  }
+  if (name === 'open_workbench_view') {
+    const vstr = String(args.view || '').trim();
+    let key = (typeof VIEW_TITLES !== 'undefined' && VIEW_TITLES[vstr]) ? vstr : '';
+    if (!key && typeof VIEW_TITLES !== 'undefined') { const f = Object.keys(VIEW_TITLES).find(k => VIEW_TITLES[k].indexOf(vstr) !== -1 || vstr.indexOf(VIEW_TITLES[k]) !== -1); if (f) key = f; }
+    if (!key) return { error: '未知页面「' + vstr + '」。可选：' + Object.keys(VIEW_TITLES).map(k => k + '(' + VIEW_TITLES[k] + ')').join('、') };
+    if (args.bookTitle) { const r = aiFindBookByRef(args.bookTitle); if (!r.book) return { error: r.error }; state.activeBookId = r.book.id; state.activeChapterId = null; }
+    openViewTab(key);
+    if (key === 'proofread' && typeof runProofreadAllInBook === 'function') runProofreadAllInBook(false);
+    saveUiLocal(); renderAll();
+    return { ok: true, openedView: VIEW_TITLES[key] };
+  }
+  if (name === 'read_chapters_batch') {
+    const br = aiResolveBookForRead(args); if (br.error) return { error: br.error };
+    const list = orderedChapters(br.book.id);
+    let targets = [];
+    if (Array.isArray(args.chapterIndexes) && args.chapterIndexes.length) targets = args.chapterIndexes.map(i => ({ idx: Number(i), ch: list[Number(i) - 1] })).filter(x => x.ch);
+    else if (args.startChapter && args.endChapter) { for (let i = Number(args.startChapter); i <= Number(args.endChapter); i++) { if (list[i - 1]) targets.push({ idx: i, ch: list[i - 1] }); } }
+    if (!targets.length) return { error: '请传 chapterIndexes 数组（如[1,2,3]）或 startChapter+endChapter 区间。该书共 ' + list.length + ' 章' };
+    const totalReq = targets.length, sliced = targets.slice(0, 10);
+    return { book: br.book.title, requestedCount: totalReq, returnedCount: sliced.length, truncatedTo10: totalReq > 10, chapters: sliced.map(({ idx, ch }) => {
+      let c = ch.content || ''; if (c.length > 6500) c = c.slice(0, 6500) + '\n…[本章过长，仅展示前6500字]…';
+      return { chapterIndex: idx, chapterId: ch.id, title: ch.title, words: chWords(ch.content), status: ch.status, outlineText: ch.outlineText || '', content: c };
+    }) };
+  }
+  if (name === 'search_in_book') {
+    const kw = String(args.keyword || '').trim(); if (!kw) return { error: 'keyword 不能为空' };
+    const br = aiResolveBookForRead(args); if (br.error) return { error: br.error };
+    const list = orderedChapters(br.book.id), idxMap = new Map(list.map((c, i) => [c.id, i + 1]));
+    const hits = []; let totalCount = 0;
+    const addHit = (where, text, pos, chapterId, chapterIndex) => {
+      totalCount++;
+      if (hits.length >= 40) return;
+      const snip = (text.slice(Math.max(0, pos - 18), pos) + '【' + text.slice(pos, pos + kw.length) + '】' + text.slice(pos + kw.length, pos + kw.length + 28)).replace(/\n/g, ' ');
+      hits.push({ where, chapterId: chapterId || '', chapterIndex: chapterIndex || 0, snippet: snip });
+    };
+    const scanText = (text, type, chId, chIdx) => {
+      if (!text) return; let p = text.indexOf(kw), local = 0;
+      while (p !== -1 && local < 4) { addHit(type, text, p, chId, chIdx); local++; p = text.indexOf(kw, p + Math.max(1, kw.length)); }
+    };
+    for (let i = 0; i < list.length; i++) {
+      const c = list[i];
+      scanText(c.title, '章节标题', c.id, i + 1);
+      scanText(c.outlineText, `第${i + 1}章《${c.title}》细纲`, c.id, i + 1);
+      scanText(c.content, `第${i + 1}章《${c.title}》正文`, c.id, i + 1);
+      if (hits.length >= 40 && totalCount > 60) break;
+    }
+    for (const p of visibleItems(db.characters).filter(x => x.bookId === br.book.id)) {
+      if ((p.name + (p.aliases || '')).includes(kw)) addHit('人物卡：' + p.name, (p.identity || '') + ' ' + (p.personality || '') + ' ' + (p.note || ''), Math.max(0, (p.name + (p.aliases || '')).indexOf(kw)) ? 0 : 0, '', 0);
+    }
+    for (const w of visibleItems(db.worldItems).filter(x => x.bookId === br.book.id)) {
+      const combined = (w.title || '') + '：' + (w.content || ''); const pos = combined.indexOf(kw);
+      if (pos !== -1) addHit('世界观：' + w.title, combined, pos, '', 0);
+    }
+    return { keyword: kw, book: br.book.title, totalHitsShown: hits.length, truncatedAt40: totalCount > hits.length, results: hits };
+  }
+  if (name === 'get_foreshadow_list') {
+    const br = aiResolveBookForRead(args); if (br.error) return { error: br.error };
+    const stLabel = { unplanted: '待埋设', planted: '已埋未回收', resolved: '已回收' };
+    return visibleItems(db.foreshadows).filter(x => x.bookId === br.book.id).map(f => ({ id: f.id, content: f.content, plantChapterLabel: f.plantChapterLabel || '', planChapterLabel: f.planChapterLabel || '', status: stLabel[f.status] || f.status, statusKey: f.status, note: f.note || '' }));
+  }
+  if (name === 'get_notes_list') {
+    const br = aiResolveBookForRead(args); if (br.error) return { error: br.error };
+    return visibleItems(db.notes).filter(x => x.bookId === br.book.id).slice(0, 80).map(n => ({ id: n.id, content: n.content, tags: n.tags || '' }));
+  }
+  if (name === 'get_manuscript_health') {
+    const br = aiResolveBookForRead(args); if (br.error) return { error: br.error };
+    const list = orderedChapters(br.book.id);
+    const lowWords = [], missingOutline = [], titleMap = {};
+    let totalWords = 0, writtenChs = 0;
+    list.forEach((c, i) => {
+      const w = chWords(c.content); totalWords += w; if (w > 0) writtenChs++;
+      if ((c.status === 'done' || c.status === 'draft') && w > 0 && w < Math.min(1200, (c.wordGoal || 2000) * 0.6)) lowWords.push(`第${i + 1}章《${c.title}》(${w}字)`);
+      if (w >= 500 && !(c.outlineText || '').trim()) missingOutline.push(`第${i + 1}章《${c.title}》`);
+      const t = (c.title || '').trim(); if (t) titleMap[t] = (titleMap[t] || 0) + 1;
+    });
+    const dupTitles = Object.keys(titleMap).filter(t => titleMap[t] > 1);
+    const chars = visibleItems(db.characters).filter(x => x.bookId === br.book.id);
+    const charStats = chars.map(c => {
+      const names = [c.name].concat(String(c.aliases || '').split(/[,，、\/\s]+/).filter(Boolean)).filter(Boolean);
+      const appear = [];
+      list.forEach((ch, i) => { if (names.some(nm => nm && (ch.content || '').includes(nm))) appear.push(i + 1); });
+      return { name: c.name, identity: c.identity || '', appearChapterCount: appear.length, firstAppear: appear.length ? appear[0] : 0, lastAppear: appear.length ? appear[appear.length - 1] : 0 };
+    });
+    const fs = visibleItems(db.foreshadows).filter(x => x.bookId === br.book.id);
+    const openFs = fs.filter(f => f.status !== 'resolved');
+    return {
+      book: br.book.title, totalChapters: list.length, writtenChapters: writtenChs, emptyOutlineCount: list.filter(c => !(c.outlineText || '').trim()).length,
+      totalWords, lowWordsChapters: lowWords, contentWithoutOutline: missingOutline.slice(0, 30), duplicateTitles: dupTitles,
+      characters: charStats, neverAppearedCharacters: charStats.filter(c => c.appearChapterCount === 0 && writtenChs > 0).map(c => c.name),
+      foreshadowSummary: { total: fs.length, unresolvedCount: openFs.length, unresolvedList: openFs.slice(0, 25).map(f => ({ content: f.content, planChapterLabel: f.planChapterLabel || '未定', status: f.status })) }
+    };
+  }
+  return { error: '未知的即时工具 ' + name };
+}
+
+function safeProofreadIssues(chs, types) {
+  const tset = new Set(types || ['错别字', '重复字词']);
+  return runProofreadOnChapters(chs).filter(i => {
+    if (!tset.has(i.type)) return false;
+    if (!i.wrong || i.wrong === i.right) return false; // 敏感词在“仅提示”模式下 right===wrong，绝不盲改
+    if (i.type === '敏感词' && !tset.has('敏感词')) return false;
+    return true;
+  });
+}
+
+// 返回动作数组（每个动作带 .bookId 与 .bookTitle）；参数目标有误时抛 toolArgError 由上层反馈给模型自纠
+function buildExtraWriteAction(name, args, writeCtx) {
+  args = args || {};
+  if (name === 'create_book') {
+    const title = String(args.title || '').trim();
+    if (!title) throw toolArgError('新建书必须提供书名 title');
+    const created = (writeCtx && writeCtx.createdBooks) || [];
+    if (created.some(c => c.title === title)) throw toolArgError(`本轮已经排队新建一本《${title}》了，不要重复创建`);
+    if (!args.createDuplicate && aiAllBooks().some(b => b.title === title)) throw toolArgError(`书库里已经有一本《${title}》了！若用户是想打开它，请调用 switch_book；若想往里面写内容，直接对现有书调写入工具；若确实要再建同名一本，请改传 createDuplicate=true 或让用户换个书名。`);
+    const newBookId = uid(), volId = uid();
+    if (writeCtx) { writeCtx.createdBooks = created; created.push({ bookId: newBookId, title }); writeCtx.lastCreatedBookId = newBookId; writeCtx.lastCreatedBookTitle = title; }
+    const payload = { bookId: newBookId, volumeId: volId, title, desc: args.desc || '', genre: args.genre || '', tags: args.tags || '', goalWords: Number(args.goalWords) || 100000, autoOpen: args.autoOpen !== false };
+    return [{
+      id: uid(), kind: 'create_book', bookId: newBookId, bookTitle: title,
+      label: `新建书籍《${title}》${args.genre ? '（' + args.genre + '）' : ''}`,
+      detail: `简介：${payload.desc || '（未填）'}\n自动建「第一卷」和「第1章」占位；随后本轮一起确认的大纲/细纲/人物会自动写进这本新书。执行后${payload.autoOpen ? '自动切换打开这本新书' : '保留在当前书界面'}。`,
+      payload
+    }];
+  }
+
+  // 删除整本书：强制显式 bookTitle，绝不默认删当前书
+  if (name === 'delete_book') {
+    const ref = String(args.bookTitle || '').trim();
+    if (!ref) throw toolArgError('删除整本书必须明确传 bookTitle 指定删哪一本，禁止默认删除当前书。请先确认用户要删的书名。');
+    const r = aiFindBookByRef(ref); if (!r.book) throw toolArgError(r.error || '找不到书');
+    const chs = orderedChapters(r.book.id);
+    return [{ id: uid(), kind: 'delete_book', bookId: r.book.id, bookTitle: r.book.title, label: `【移入回收站】删除整本书《${r.book.title}》`, detail: `含 ${chs.length} 章、共 ${numFmt(bookWordCount(r.book.id))} 字。不是永久销毁——删除后可随时去「回收站」一键还原，且执行前自动建全库备份。`, payload: { bookId: r.book.id } }];
+  }
+
+  const tgt = aiResolveWriteTarget(args, writeCtx);
+
+  if (name === 'update_book_info') {
+    return [{ id: uid(), kind: 'update_book_info', bookId: tgt.bookId, bookTitle: tgt.bookTitle, label: `修改书籍资料：《${tgt.bookTitle}》${args.newTitle ? ' → 新书名《' + args.newTitle + '》' : ''}`, detail: [args.newTitle && '书名改为：' + args.newTitle, args.desc !== undefined && '简介改为：' + args.desc, args.genre && '题材：' + args.genre, args.tags && '标签：' + args.tags, args.goalWords && '目标字数：' + args.goalWords].filter(Boolean).join('\n') || '更新书籍信息', payload: { ...args } }];
+  }
+
+  if (name === 'delete_chapters') {
+    if (tgt.pendingNew) throw toolArgError('不能删除还没真正创建的新书里的章节，请确认后再操作');
+    const list = orderedChapters(tgt.bookId);
+    let targets = [];
+    if (Array.isArray(args.chapterIds) && args.chapterIds.length) targets = list.filter(c => args.chapterIds.indexOf(c.id) !== -1);
+    else if (Array.isArray(args.chapterIndexes) && args.chapterIndexes.length) targets = args.chapterIndexes.map(i => list[Number(i) - 1]).filter(Boolean);
+    else if (args.chapterIndex) { if (list[Number(args.chapterIndex) - 1]) targets = [list[Number(args.chapterIndex) - 1]]; }
+    targets = [...new Set(targets)];
+    if (!targets.length) throw toolArgError(`在《${tgt.bookTitle}》（共 ${list.length} 章）里没找到要删的章节，请核对章序号`);
+    return [{
+      id: uid(), kind: 'delete_chapters', bookId: tgt.bookId, bookTitle: tgt.bookTitle,
+      label: `删除 ${targets.length} 章（移入回收站，可还原）`,
+      detail: `目标书：《${tgt.bookTitle}》\n将删除：\n` + targets.map(c => `• ${c.title}（${chWords(c.content)}字）`).join('\n') + `\n\n执行后可在「回收站」点还原恢复，执行前另建全库备份。`,
+      payload: { chapterIds: targets.map(c => c.id) }
+    }];
+  }
+
+  if (name === 'apply_proofread_fixes') {
+    if (tgt.pendingNew) throw toolArgError('刚建的新书还没有正文可校对，请等创建并写入正文后再校对');
+    const list = orderedChapters(tgt.bookId);
+    let chs = list;
+    if (args.chapterIndex) chs = list[Number(args.chapterIndex) - 1] ? [list[Number(args.chapterIndex) - 1]] : [];
+    else if (args.currentOnly) { const cc = currentChapter(); chs = (cc && cc.bookId === tgt.bookId) ? [cc] : (list[0] ? [list[0]] : []); }
+    if (!chs.length) throw toolArgError('找不到要校对的章节');
+    const types = Array.isArray(args.types) && args.types.length ? args.types.filter(t => ['错别字', '重复字词', '标点格式', '敏感词'].indexOf(t) !== -1) : ['错别字', '重复字词'];
+    const useTypes = types.length ? types : ['错别字', '重复字词'];
+    const issues = safeProofreadIssues(chs, useTypes);
+    if (!issues.length) throw toolArgError(`目标范围（${chs.length}章）内没有扫到「${useTypes.join('/')}」问题（已自动遵守你的忽略词表；若你想连标点一起修，请指定 types 包含“标点格式”）。无需生成空预览。`);
+    const byCh = new Map(); issues.forEach(it => { if (!byCh.has(it.chapterId)) byCh.set(it.chapterId, []); byCh.get(it.chapterId).push(it); });
+    const lines = [];
+    byCh.forEach((arr, cid) => {
+      const ch = db.chapters.find(c => c.id === cid);
+      const sample = arr.slice(0, 8).map(x => `「${x.wrong}」→「${x.right}」`).join('、');
+      lines.push(`• ${ch ? ch.title : cid}：${arr.length} 处（${sample}${arr.length > 8 ? ' 等' : ''}）`);
+    });
+    return [{
+      id: uid(), kind: 'apply_proofread_fixes', bookId: tgt.bookId, bookTitle: tgt.bookTitle,
+      label: `修正错别字${useTypes.includes('标点格式') ? '/标点' : '与叠字'}（共 ${issues.length} 处 · ${byCh.size} 章）`,
+      detail: `目标书：《${tgt.bookTitle}》\n范围：${chs.length === list.length ? '全书' : '选定章节'} · 类型：${useTypes.join('、')}（尊重忽略词表，敏感词未开星号模式不自动改）\n\n` + lines.slice(0, 35).join('\n') + (byCh.size > 35 ? `\n…另有 ${byCh.size - 35} 章` : '') + `\n\n执行时重新扫描最新正文精确替换（若你已手动改对部分错词会自动跳过），改前逐章自动存时光机快照。`,
+      payload: { chapterIds: chs.map(c => c.id), types: useTypes }
+    }];
+  }
+
+  if (name === 'replace_text_in_book') {
+    const find = String(args.find !== undefined ? args.find : '');
+    if (!find) throw toolArgError('replace_text_in_book 必须提供非空 find 原词');
+    const rep = String(args.replace !== undefined ? args.replace : '');
+    if (find === rep) throw toolArgError('find 与 replace 完全相同，无需替换');
+    if (tgt.pendingNew) throw toolArgError('目标新书尚未创建，没有正文可替换');
+    const list = orderedChapters(tgt.bookId);
+    let chs = list;
+    if (args.chapterIndex) chs = list[Number(args.chapterIndex) - 1] ? [list[Number(args.chapterIndex) - 1]] : [];
+    const per = []; let total = 0;
+    for (const ch of chs) {
+      let cnt = (ch.content || '').split(find).length - 1;
+      if (args.includeOutline) cnt += (ch.outlineText || '').split(find).length - 1;
+      if (cnt > 0) { per.push(`${ch.title}（${cnt}处）`); total += cnt; }
+    }
+    if (!total) throw toolArgError(`在《${tgt.bookTitle}》里没有找到「${find}」。可先用 search_in_book 查证原文是怎么写的。`);
+    return [{
+      id: uid(), kind: 'replace_text_in_book', bookId: tgt.bookId, bookTitle: tgt.bookTitle,
+      label: `全文替换「${find}」→「${rep}」（${total} 处）`,
+      detail: `目标书：《${tgt.bookTitle}》\n范围：${args.chapterIndex ? '仅第' + args.chapterIndex + '章' : (args.includeOutline ? '正文+细纲（全书）' : '正文（全书）')}${args.renameCharacterCard ? '\n同时更新同名人物卡名字与别名' : ''}\n\n涉及章节：\n${per.slice(0, 30).join('、')}${per.length > 30 ? ' 等' : ''}\n\n执行前逐章自动存时光机快照。`,
+      payload: { chapterIds: (args.chapterIndex ? chs : chs).filter(c => (c.content || '').includes(find) || (args.includeOutline && (c.outlineText || '').includes(find))).map(c => c.id), find, replace: rep, includeOutline: !!args.includeOutline, renameCharacterCard: !!args.renameCharacterCard }
+    }];
+  }
+
+  if (name === 'upsert_foreshadow') {
+    if (!args.content) throw toolArgError('伏笔内容 content 不能为空');
+    return [{ id: uid(), kind: 'upsert_foreshadow', bookId: tgt.bookId, bookTitle: tgt.bookTitle, label: `${args.id ? '更新' : '新增'}伏笔记录：${String(args.content).slice(0, 36)}`, detail: `目标书：《${tgt.bookTitle}》\n伏笔：${args.content}\n埋设章序号：${args.plantChapterIndex || '未指定'} · 计划回收：${args.planChapterLabel || '未定'} · 状态：${args.status || 'planted'}`, payload: { ...args } }];
+  }
+  return null;
+}
+
+// 返回字符串则已处理该 act，返回 undefined 表示不是扩展写工具
+function executeExtraWriteAction(act) {
+  const kind = act.kind, p = act.payload || {};
+  const nowTs = now();
+  if (kind === 'create_book') {
+    if ((db.books || []).some(b => b.id === p.bookId && !b.deleted)) return `《${p.title}》已经存在，跳过重复创建`;
+    const b = { id: p.bookId || uid(), title: p.title || '未命名新书', desc: p.desc || '', genre: p.genre || '', tags: p.tags || '', goalWords: p.goalWords || 100000, feePerK: 30, createdAt: nowTs, updatedAt: nowTs, deleted: false };
+    db.books.push(b); getOutline(b.id);
+    const v = { id: p.volumeId || uid(), bookId: b.id, title: '第一卷', goal: '', conflict: '', summary: '', sort: 1, createdAt: nowTs, updatedAt: nowTs, deleted: false };
+    db.volumes.push(v);
+    const c = { id: uid(), bookId: b.id, volumeId: v.id, title: '第1章', content: '', status: 'planned', sort: 1, outlineText: '', characters: '', scene: '', conflictPoint: '', hook: '', wordGoal: 2000, createdAt: nowTs, updatedAt: nowTs, deleted: false };
+    db.chapters.push(c); touchMeta();
+    act.switchBookAfter = p.autoOpen !== false; act.firstChapterId = c.id;
+    return `已新建书籍《${b.title}》（含第一卷和第1章占位）`;
+  }
+  if (kind === 'update_book_info') {
+    const b = (db.books || []).find(x => x.id === (act.bookId || p.bookTitle) && !x.deleted) || aiExistingBookForWrite(act.bookId);
+    if (p.newTitle && String(p.newTitle).trim()) b.title = String(p.newTitle).trim();
+    if (p.desc !== undefined) b.desc = p.desc;
+    if (p.genre !== undefined) b.genre = p.genre;
+    if (p.tags !== undefined) b.tags = p.tags;
+    if (p.goalWords !== undefined) b.goalWords = Number(p.goalWords) || b.goalWords;
+    b.updatedAt = nowTs; touchMeta();
+    return `已更新书籍资料《${b.title}》`;
+  }
+  if (kind === 'delete_book') {
+    const b = db.books.find(x => x.id === p.bookId && !x.deleted);
+    if (!b) return '该书不在书库里或已在回收站';
+    b.deleted = true; b.updatedAt = nowTs; touchMeta();
+    if (state.activeBookId === b.id) {
+      const remain = aiAllBooks()[0];
+      if (remain) safeSwitchActiveBook(remain.id); else { state.activeBookId = null; state.activeChapterId = null; }
+    }
+    return `已将《${b.title}》移入回收站（可在「回收站」还原）`;
+  }
+  if (kind === 'delete_chapters') {
+    aiExistingBookForWrite(act.bookId || (db.chapters.find(c => p.chapterIds && p.chapterIds.indexOf(c.id) !== -1) || {}).bookId);
+    const ids = p.chapterIds || []; let cnt = 0;
+    for (const ch of db.chapters) { if (ids.indexOf(ch.id) !== -1 && !ch.deleted) { ch.deleted = true; ch.updatedAt = nowTs; cnt++; ui.tabs = ui.tabs.filter(t => t !== 'ch:' + ch.id); if (state.activeChapterId === ch.id) state.activeChapterId = null; } }
+    if (!state.activeChapterId) { const first = orderedChapters(state.activeBookId)[0]; if (first) state.activeChapterId = first.id; }
+    touchMeta();
+    return `已将 ${cnt} 章移入回收站（可随时还原）`;
+  }
+  if (kind === 'apply_proofread_fixes') {
+    aiExistingBookForWrite(act.bookId);
+    const list = orderedChapters(act.bookId).filter(c => !p.chapterIds || p.chapterIds.indexOf(c.id) !== -1);
+    const issues = safeProofreadIssues(list, p.types || ['错别字', '重复字词']);
+    const byCh = new Map(); issues.forEach(i => { if (!byCh.has(i.chapterId)) byCh.set(i.chapterId, []); byCh.get(i.chapterId).push(i); });
+    let replaced = 0, chaptersTouched = 0;
+    byCh.forEach((arr, cid) => {
+      const ch = db.chapters.find(c => c.id === cid && !c.deleted); if (!ch) return;
+      arr.sort((a, b) => b.start - a.start);
+      createSnapshotForChapter(ch, 'AI 批量改错别字前自动备份');
+      let changed = 0, txt = ch.content || '';
+      for (const it of arr) {
+        if (txt.substr(it.start, it.wrong.length) === it.wrong) { txt = txt.slice(0, it.start) + it.right + txt.slice(it.end); changed++; }
+      }
+      if (changed > 0) { ch.content = txt; markChapterEdited(ch); replaced += changed; chaptersTouched++; }
+    });
+    if (typeof ui !== 'undefined' && ui.rightTab === 'proof' && state.activeBookId === act.bookId && typeof runProofreadAllInBook === 'function') runProofreadAllInBook(false);
+    touchMeta();
+    return replaced ? `已修正错别字/格式共 ${replaced} 处（涉及 ${chaptersTouched} 章，原稿已逐章备份；若你手动改过部分位置已自动跳过）` : '执行时重新扫描未发现可精确匹配替换的项（可能已被你手动改好）';
+  }
+  if (kind === 'replace_text_in_book') {
+    aiExistingBookForWrite(act.bookId);
+    let cnt = 0, chCnt = 0, cardCnt = 0;
+    for (const ch of orderedChapters(act.bookId)) {
+      if (p.chapterIds && p.chapterIds.indexOf(ch.id) === -1) continue;
+      const hasC = (ch.content || '').indexOf(p.find) !== -1, hasO = p.includeOutline && (ch.outlineText || '').indexOf(p.find) !== -1;
+      if (!hasC && !hasO) continue;
+      createSnapshotForChapter(ch, 'AI 全文替换前自动备份');
+      if (hasC) { const parts = ch.content.split(p.find); cnt += parts.length - 1; ch.content = parts.join(p.replace); }
+      if (hasO) { ch.outlineText = ch.outlineText.split(p.find).join(p.replace); }
+      ch.updatedAt = nowTs; markChapterEdited(ch); chCnt++;
+    }
+    if (p.renameCharacterCard) {
+      for (const c of visibleItems(db.characters).filter(x => x.bookId === act.bookId)) {
+        if (c.name === p.find) { c.aliases = (c.aliases ? c.aliases + '、' : '') + p.find; c.name = p.replace; c.updatedAt = nowTs; cardCnt++; }
+      }
+    }
+    touchMeta();
+    return `已完成替换：共替换 ${cnt} 处（涉及 ${chCnt} 章${cardCnt ? `，同步更新 ${cardCnt} 张人物卡` : ''}），旧稿已备份`;
+  }
+  if (kind === 'upsert_foreshadow') {
+    const bookId = act.bookId || state.activeBookId;
+    aiExistingBookForWrite(bookId);
+    let f = p.id ? db.foreshadows.find(x => x.id === p.id && !x.deleted) : visibleItems(db.foreshadows).find(x => x.bookId === bookId && x.content === p.content);
+    if (!f) { f = { id: uid(), bookId, content: '', plantChapterId: '', plantChapterLabel: '', planChapterLabel: '', status: 'planted', note: '', createdAt: nowTs, updatedAt: nowTs, deleted: false }; db.foreshadows.push(f); }
+    f.content = p.content || f.content;
+    if (p.plantChapterIndex) { const ch = orderedChapters(bookId)[Number(p.plantChapterIndex) - 1]; if (ch) { f.plantChapterId = ch.id; f.plantChapterLabel = ch.title.slice(0, 16); } }
+    if (p.planChapterLabel !== undefined) f.planChapterLabel = p.planChapterLabel;
+    if (p.status) f.status = p.status;
+    if (p.note !== undefined) f.note = p.note;
+    f.updatedAt = nowTs; touchMeta();
+    return `已保存伏笔「${(f.content || '').slice(0, 20)}」（状态：${f.status}）`;
+  }
+  return undefined;
+}
+
+
 /* ==== module: ai_agent.js ==== */
 /* ================= 能操作工作台的 AI Agent（工具调用 + 预览确认写入） ================= */
 window.__NO_TOOLS_MODELS__ = window.__NO_TOOLS_MODELS__ || [];
-const AI_SYSTEM_PROMPT = `你是「俊晗小说工作台」里的内置写作与操作助手。你和普通聊天机器人不同：你拥有直接操作这本书工作台数据的工具（tools）。
+const AI_SYSTEM_PROMPT = `你是「俊晗小说工作台」里的内置写作与操作助手，拥有直接操作整个工作台（跨书库、书籍资料、大纲、分卷、细纲、正文、人物卡、世界观、伏笔、便签、校对、界面导航）的工具（tools）。
 
-【最重要的执行规则】
-1. 当用户要求“整理大纲”“把大纲放进模块”“写入大纲”“整理细纲”“填细纲”“新增章节”“加一章”“写第X章细纲”“修改/插入正文”“新建人物卡”“加便签”等操作时，【必须调用对应的写入工具】，严禁只在聊天文字里说“已写入”或“我可以帮你写”，更严禁把用户原文原样复述一遍。
-2. 写入工具被调用后，系统会把它们放入「待确认清单」展示给用户。所以你在文字回复里要说：“我已经为你整理好了以下操作，请在下方预览确认后点击执行”，绝对不要说“我已经替你写入完成了”。
-3. 整理用户发来的原文时，必须忠实地拆分到正确的结构字段，保持用户的剧情、人设、人物对话原意，绝不擅自增加新剧情、不改原文核心设定，不要输出空泛套话。
-4. 如果需要了解当前书里的信息（已有哪些章节、第几章叫什么、人物卡内容、全书大纲现有内容），先调用读取工具查询，再决定如何写入，避免重复创建已有章节或覆盖错章节。
-5. 用户给出的章节标题、章节号尽量保留对应关系。batch_set_chapter_outlines 的 matchBy='index' 表示按章序号（第1章、第2章…）对应更新已有章节细纲，对应不上的再按 createMissingChapters 新建。
-6. 如果一次要写入很多章细纲（超过10章），请拆成多次调用 batch_set_chapter_outlines（每次传5到10章 items）分批提交，避免单次参数过长被截断。 7. 语言简洁、专业、自然，说人话，少客套。回答涉及小说创作时，文风要口语化有张力、杜绝AI腔。`;
+【铁律：要么调工具，要么说实话，绝不演戏】
+1. 用户要求任何实际操作（新建书、切书、打开某章/页面、整理大纲、填细纲、新增/删除章节、写正文、润色、建人物卡、写伏笔、加便签、改错别字、改名/全文替换等），【必须调用对应工具】，严禁只在聊天里口头答应，严禁把用户原文复述一遍冒充完成，严禁编造“已写入完成”。
+2. 工具分两类：
+   - 读取/查询/界面跳转类工具（如 list_all_books、switch_book、open_chapter、open_workbench_view、read_chapters_batch、search_in_book、get_manuscript_health 等）：系统会立即执行，你拿到结果后直接回答用户。
+   - 写入/修改类工具：调用后系统会把它们放入「待确认清单」让用户勾选确认。所以在你的最终文字里要说“我已经为你整理好了 X 项操作预览，请点下方「确认执行选中项」生效（已自动备份）”，绝对不能说“我已经替你改完了”。如果你只想给建议不想改稿，也可以直接在文字里给方案。
+
+【跨书与开书规则（很重要，别写错书！）】
+3. 大多数读写工具都支持可选参数 bookTitle 指定目标书。不传时作用于“当前打开的书”（或本轮刚 create_book 排队的这本新书）。如果不确定用户指的是哪本书，先调 list_all_books 或 get_book_overview 核实，禁止瞎猜书名。
+4. 新建书必须调 create_book。新建书后同一轮里紧接着写大纲、分卷、人物、细纲时，【直接接着调这些写入工具、不用传 bookTitle】——系统会自动把这些写入归到刚建的新书，不会写进旧书！如果你想写回旧书，才显式传旧书的 bookTitle。
+5. 一本新书写完整骨架的标准顺序（用户让你开新书/搭骨架/一口气整理大纲细纲时按这个节奏连续干完，中途不要停下来问用户是否继续）：
+   第1步：create_book 建书（带 title、genre、desc）。
+   第2步：set_book_outline 填全书大纲分区（logline、sellingPoints、worldview、mainPlot、subPlots、charactersRelation、ending，忠实保留用户设定不瞎改核心剧情）；同时按需 upsert_volume 建各分卷（带 title、goal、conflict、summary）。
+   第3步：upsert_character 建核心人物卡（主角、主要配角、反派等，每人一次调用，写清身份/性格/能力/关系）。
+   第4步：batch_set_chapter_outlines 写细纲！【每次传 5~7 章 items 分多批连续调用】，直到写够用户要求的章数（items 里给 chapterIndex、title、outline，尽量给 characters/conflictPoint/hook）。create_book 已自带第1章占位，第1章细纲传 chapterIndex:1 会自动填进这一章而不会多建空章。
+   第5步：全部批次都提交预览后，最后用 3~6 行简短中文总结搭了什么、提醒用户点「确认执行选中项」一次性落库。不要重复粘贴大纲全文。
+
+【写作质量与资料库一致性】
+6. 写正文、写细纲、润色前先利用上下文里随身的 Story Bible（人物卡摘要、分卷目标、未回收伏笔）或主动调用 get_characters_list / get_full_outline / get_chapter_detail 读取相邻章节，保持人物称谓、性格、时间线一致（参考长篇工作台惯例：写第30章也要记得第1章的人设）。
+7. 用户要求整理他发来的大纲/细纲时：忠实拆分到对应字段，保留原剧情、人设、人物对话原意，不擅自加新剧情。用户要求润色正文时：去 AI 腔、去翻译腔、口语化有张力有画面感，保留剧情走向和人物对话核心内容，调用 write_chapter_content（明确 mode=append 作为参考稿还是 mode=replace 整章替换——拿不准就优先 append 或先询问，覆盖正文前系统也会自动备份到时光机）。
+8. 修错别字优先调 apply_proofread_fixes（用本地校对词库，不瞎猜），用户给具体错词对或要改角色名才用 replace_text_in_book。删除章节/删书用 delete_chapters / delete_book，它们只进回收站可还原，但你也必须提醒用户这是移入回收站。
+9. 如果工具返回 error：读错误原因自纠一次（如章节号不对、书名不全就先用读取工具核对），不要拿一模一样的参数反复重试。语言简洁、专业、像懂网文的老编辑一样说人话。`;
 
 const AI_TOOL_SCHEMAS = [
   { type: 'function', function: { name: 'get_book_overview', description: '读取当前书籍基本信息、全书总字数、卷列表和全部章节目录（含章序号、chapterId、标题、字数、状态和细纲摘要）', parameters: { type: 'object', properties: {} } } },
@@ -1540,15 +2045,42 @@ const AI_TOOL_SCHEMAS = [
   { type: 'function', function: { name: 'add_note', description: '新增一条灵感便签', parameters: { type: 'object', properties: { content: { type: 'string' }, tags: { type: 'string' } }, required: ['content'] } } }
 ];
 
+function ensureAiSchemasEnhanced() {
+  if (typeof window !== 'undefined' && window.__AI_SCHEMAS_EXT_DONE__) return;
+  const have = new Set(AI_TOOL_SCHEMAS.map(s => s.function && s.function.name));
+  for (const sch of getExtraToolSchemas()) if (!have.has(sch.function.name)) { AI_TOOL_SCHEMAS.push(sch); have.add(sch.function.name); }
+  const bookRefProp = { type: 'string', description: '可选：目标书名（支持部分书名匹配）。不填默认当前打开的书，或本轮刚 create_book 的新书' };
+  for (const s of AI_TOOL_SCHEMAS) {
+    if (!s || !s.function) continue;
+    const fn = s.function, n = fn.name;
+    if (['set_book_outline','upsert_volume','batch_set_chapter_outlines','create_chapter','write_chapter_content','rename_chapter','set_chapter_status','upsert_character','upsert_world_item','add_note','get_book_overview','get_full_outline','get_chapter_detail','get_characters_list','get_world_list','get_local_proofread'].indexOf(n) !== -1 && fn.parameters) {
+      fn.parameters.properties = fn.parameters.properties || {};
+      if (!fn.parameters.properties.bookTitle) fn.parameters.properties.bookTitle = bookRefProp;
+    }
+    if (['get_chapter_detail','write_chapter_content','rename_chapter','set_chapter_status','get_local_proofread'].indexOf(n) !== -1 && fn.parameters && fn.parameters.properties) {
+      if (!fn.parameters.properties.chapterTitle) fn.parameters.properties.chapterTitle = { type: 'string', description: '可选：按章节标题关键字定位章节（与 chapterIndex 二选一）' };
+    }
+    if (n === 'batch_set_chapter_outlines' && fn.parameters) fn.parameters.properties.targetVolumeTitle = { type: 'string', description: '新建章节放入哪一卷（按卷名，不填放第一卷）' };
+    if (n === 'create_chapter' && fn.parameters) fn.parameters.properties.volumeTitle = { type: 'string', description: '放入哪一卷（按卷名）' };
+  }
+  if (typeof window !== 'undefined') window.__AI_SCHEMAS_EXT_DONE__ = true;
+}
+
 function findChapterByArgs(bookId, args) {
+  args = args || {};
   const list = orderedChapters(bookId);
   if (args.chapterId) { const c = db.chapters.find(x => x.id === args.chapterId && !x.deleted && x.bookId === bookId); if (c) return { ch: c, index: list.indexOf(c) + 1 }; }
   if (args.chapterIndex) { const idx = Number(args.chapterIndex); const c = list[idx - 1]; if (c) return { ch: c, index: idx }; }
+  if (args.chapterTitle) { const kw = String(args.chapterTitle).trim(); const c = list.find(x => x.title === kw) || list.find(x => x.title.includes(kw)); if (c) return { ch: c, index: list.indexOf(c) + 1 }; }
   return null;
 }
 
 function runReadTool(name, args) {
-  const b = activeBook(); const bookId = b ? b.id : '';
+  args = args || {};
+  if (isExtraImmediateTool(name)) return runExtraImmediateTool(name, args);
+  let b = activeBook();
+  if (args.bookTitle) { const r = aiFindBookByRef(args.bookTitle); if (r.error) return { error: r.error }; b = r.book; }
+  const bookId = b ? b.id : '';
   if (name === 'get_book_overview') {
     const vols = bookVolumes(bookId);
     const list = orderedChapters(bookId).map((c, i) => {
@@ -1563,7 +2095,7 @@ function runReadTool(name, args) {
     return r;
   }
   if (name === 'get_chapter_detail') {
-    const f = findChapterByArgs(bookId, args); if (!f) return { error: '未找到该章节序号' };
+    const f = findChapterByArgs(bookId, args); if (!f) return { error: '未找到该章节（请传 chapterIndex 章序号或准确的 chapterTitle）' };
     const c = f.ch; let content = c.content || '';
     if (content.length > 15000) content = content.slice(0, 7500) + '\n…[中间过长省略]…\n' + content.slice(-7000);
     return { chapterIndex: f.index, chapterId: c.id, title: c.title, words: chWords(c.content), status: c.status, outlineText: c.outlineText, characters: c.characters, scene: c.scene, conflictPoint: c.conflictPoint, hook: c.hook, content };
@@ -1576,16 +2108,19 @@ function runReadTool(name, args) {
   }
   if (name === 'get_local_proofread') {
     let chs = orderedChapters(bookId);
-    if (args.chapterIndex) { const f = findChapterByArgs(bookId, args); chs = f ? [f.ch] : []; }
+    if (args.chapterIndex || args.chapterId || args.chapterTitle) { const f = findChapterByArgs(bookId, args); chs = f ? [f.ch] : []; }
     const all = runProofreadOnChapters(chs);
     const byType = {}; all.forEach(i => byType[i.type] = (byType[i.type] || 0) + 1);
-    return { totalIssues: all.length, byType, sampleIssues: all.slice(0, 80).map(i => ({ chapterTitle: i.chapterTitle, type: i.type, wrong: i.wrong, right: i.right, reason: i.reason })) };
+    return { scope: chs.length === 1 ? chs[0].title : '全书', totalIssues: all.length, byType, sampleIssues: all.slice(0, 120).map(i => ({ chapterTitle: i.chapterTitle, type: i.type, wrong: i.wrong, right: i.right, reason: i.reason })), tip: '若用户要直接修复这些错别字，请调用 apply_proofread_fixes 生成批量替换预览。' };
   }
-  return { error: '未知读取工具 ' + name };
+  return { error: '未知工具 ' + name };
 }
 
-function buildWriteActionsFromTool(name, args) {
-  const b = activeBook(); const bookId = b ? b.id : '';
+function buildWriteActionsFromTool(name, args, writeCtx) {
+  args = args || {};
+  if (isExtraWriteTool(name)) return buildExtraWriteAction(name, args, writeCtx || { createdBooks: [] }) || [];
+  const tgt = aiResolveWriteTarget(args, writeCtx || { createdBooks: [] });
+  const bookId = tgt.bookId;
   const out = [];
   const short = (s, n) => String(s || '').slice(0, n || 110) + (String(s || '').length > (n || 110) ? '…' : '');
   if (name === 'set_book_outline') {
@@ -1595,31 +2130,35 @@ function buildWriteActionsFromTool(name, args) {
       else if (args.clearUnmentioned) { valid[k] = ''; count++; }
     }
     const summary = Object.keys(valid).map(k => { const label = (OUTLINE_FIELDS.find(x => x[0] === k) || ['', k])[1]; return `【${label}】${(valid[k] || '').length}字：${short(valid[k], 90)}`; }).join('\n');
-    out.push({ id: uid(), kind: name, label: `更新全书大纲（${Object.keys(valid).length} 个分区${args.clearUnmentioned ? '，覆盖其余分区' : '，其余分区保持不变'}）`, detail: summary, payload: { sections: valid, clearUnmentioned: !!args.clearUnmentioned } });
+    out.push({ id: uid(), kind: name, label: `更新全书大纲（${Object.keys(valid).length} 个分区${args.clearUnmentioned ? '，覆盖其余分区' : '，其余分区保持不变'}）`, detail: summary || '（未指定分区）', payload: { sections: valid, clearUnmentioned: !!args.clearUnmentioned } });
   } else if (name === 'upsert_volume') {
-    const old = args.volumeId ? db.volumes.find(v => v.id === args.volumeId && !v.deleted) : null;
-    out.push({ id: uid(), kind: name, label: `${old ? '修改卷' : '新建卷'}：${args.title}`, detail: [args.goal && '目标：' + args.goal, args.conflict && '冲突：' + args.conflict, args.summary && '梗概：' + short(args.summary, 200)].filter(Boolean).join('\n'), payload: args });
+    const old = args.volumeId ? db.volumes.find(v => v.id === args.volumeId && v.bookId === bookId && !v.deleted) : db.volumes.find(v => v.bookId === bookId && v.title === args.title && !v.deleted);
+    out.push({ id: uid(), kind: name, label: `${old ? '修改卷' : '新建卷'}：${args.title}`, detail: [args.goal && '目标：' + args.goal, args.conflict && '冲突：' + args.conflict, args.summary && '梗概：' + short(args.summary, 200)].filter(Boolean).join('\n'), payload: { ...args, volumeId: args.volumeId || (old ? old.id : undefined) } });
   } else if (name === 'batch_set_chapter_outlines') {
     const items = Array.isArray(args.items) ? args.items : [];
+    if (!items.length) throw toolArgError('batch_set_chapter_outlines 的 items 不能为空数组');
     const lines = items.map((it, i) => {
-      const f = (it.chapterId || it.chapterIndex) ? findChapterByArgs(bookId, { chapterId: it.chapterId, chapterIndex: it.chapterIndex }) : null;
-      const modeTag = f ? `更新现有《${f.ch.title}》` : (args.createMissingChapters === false ? `仅记录（找不到对应章则不新建）` : `新建章节《${it.title}》`);
-      return `${i + 1}. ${modeTag} → ${it.title}（细纲 ${String(it.outline || '').length} 字）\n   ${short(it.outline, 110)}`;
+      const f = (it.chapterId || it.chapterIndex || it.title) ? (it.chapterId || it.chapterIndex ? findChapterByArgs(bookId, { chapterId: it.chapterId, chapterIndex: it.chapterIndex }) : null) : null;
+      const modeTag = f ? `更新现有《${f.ch.title}》` : (args.createMissingChapters === false ? `找不到对应章则跳过` : `新建章节《${it.title}》`);
+      return `${i + 1}. ${modeTag} → ${it.title || '未命名'}（细纲 ${String(it.outline || '').length} 字）\n   ${short(it.outline, 110)}`;
     }).join('\n');
-    out.push({ id: uid(), kind: name, label: `批量写入细纲表（共 ${items.length} 章细纲）`, detail: lines || '（空）', payload: args });
+    out.push({ id: uid(), kind: name, label: `批量写入细纲表（共 ${items.length} 章细纲${args.targetVolumeTitle ? '，目标卷：' + args.targetVolumeTitle : ''}）`, detail: lines || '（空）', payload: args });
   } else if (name === 'create_chapter') {
-    out.push({ id: uid(), kind: name, label: `新增一章：《${args.title}》`, detail: `位置：${args.afterIndex ? '第' + args.afterIndex + '章之后' : '当前卷末尾'}\n细纲：${short(args.outline || '（无）', 100)}\n正文：${args.content ? args.content.length + '字（' + short(args.content, 120) + '）' : '（暂空，等你写）'}`, payload: args });
+    if (!args.title) throw toolArgError('create_chapter 需要章节标题 title');
+    out.push({ id: uid(), kind: name, label: `新增一章：《${args.title}》`, detail: `位置：${args.volumeTitle || args.targetVolumeTitle ? '放入卷「' + (args.volumeTitle || args.targetVolumeTitle) + '」' : (args.afterIndex ? '第' + args.afterIndex + '章之后' : '当前卷末尾')}\n细纲：${short(args.outline || '（无）', 100)}\n正文：${args.content ? args.content.length + '字（' + short(args.content, 120) + '）' : '（暂空，等你写）'}`, payload: args });
   } else if (name === 'write_chapter_content') {
     const f = findChapterByArgs(bookId, args);
-    if (!f) { out.push({ id: uid(), kind: 'invalid', label: `写正文失败：找不到指定章节`, detail: `模型给的 chapterIndex=${args.chapterIndex || ''} 不存在，请取消后重新说明章节。`, payload: null }); return out; }
-    const modeLabel = { replace: '整章替换（旧稿自动存时光机）', append: '追加到本章末尾', prepend: '插入到本章开头' }[args.mode] || '写入';
-    out.push({ id: uid(), kind: name, label: `${modeLabel}：《${f.ch.title}》（原文 ${chWords(f.ch.content)}字 → 新增 ${String(args.content || '').length} 字）`, detail: short(args.content, 360), payload: { ...args, chapterId: f.ch.id } });
+    if (!f) { out.push({ id: uid(), kind: 'invalid', label: `写正文失败：找不到指定章节`, detail: `在《${tgt.bookTitle}》里找不到 chapterIndex=${args.chapterIndex || ''} / chapterTitle=${args.chapterTitle || ''}，请先用 get_book_overview 核对章节再重发。`, payload: null }); }
+    else {
+      const modeLabel = { replace: '整章替换（旧稿自动存时光机）', append: '追加到本章末尾', prepend: '插入到本章开头' }[args.mode] || '写入';
+      out.push({ id: uid(), kind: name, label: `${modeLabel}：《${f.ch.title}》（原文 ${chWords(f.ch.content)}字 → 新增 ${String(args.content || '').length} 字）`, detail: short(args.content, 360), payload: { ...args, chapterId: f.ch.id } });
+    }
   } else if (name === 'rename_chapter') {
     const f = findChapterByArgs(bookId, args);
-    out.push({ id: uid(), kind: name, label: f ? `重命名《${f.ch.title}》→《${args.newTitle}》` : '重命名章节（未找到章节）', detail: '', payload: { chapterId: f ? f.ch.id : null, newTitle: args.newTitle } });
+    out.push({ id: uid(), kind: name, label: f ? `重命名《${f.ch.title}》→《${args.newTitle}》` : '重命名章节（未找到章节）', detail: f ? '' : `在《${tgt.bookTitle}》未找到目标章节`, payload: { chapterId: f ? f.ch.id : null, newTitle: args.newTitle } });
   } else if (name === 'set_chapter_status') {
     const f = findChapterByArgs(bookId, args);
-    out.push({ id: uid(), kind: name, label: f ? `修改《${f.ch.title}》状态为「${statusLabel(args.status)}」` : '修改章节状态', detail: '', payload: { chapterId: f ? f.ch.id : null, status: args.status } });
+    out.push({ id: uid(), kind: name, label: f ? `修改《${f.ch.title}》状态为「${statusLabel(args.status)}」` : '修改章节状态（未找到）', detail: '', payload: { chapterId: f ? f.ch.id : null, status: args.status } });
   } else if (name === 'upsert_character') {
     const exist = args.id ? db.characters.find(x => x.id === args.id) : visibleItems(db.characters).find(x => x.bookId === bookId && x.name === args.name);
     out.push({ id: uid(), kind: name, label: `${exist ? '更新人物卡' : '新增人物卡'}：${args.name}`, detail: [args.identity && '身份：' + args.identity, args.personality && '性格：' + args.personality, args.note && '备注：' + args.note].filter(Boolean).join('\n') || short(JSON.stringify(args), 160), payload: { ...args, id: args.id || (exist ? exist.id : undefined) } });
@@ -1628,6 +2167,7 @@ function buildWriteActionsFromTool(name, args) {
   } else if (name === 'add_note') {
     out.push({ id: uid(), kind: name, label: '新增一条灵感便签', detail: short(args.content, 180), payload: args });
   }
+  for (const a of out) { a.bookId = a.bookId || bookId; a.bookTitle = a.bookTitle || tgt.bookTitle; }
   return out;
 }
 
@@ -1652,20 +2192,25 @@ function resolveWriteTargetChapter(bookId, item, matchBy) {
 }
 
 function executeWriteAction(act) {
-  const b = activeBook(); const bookId = b ? b.id : '';
+  if (isExtraWriteTool(act.kind)) return executeExtraWriteAction(act);
   const nowTs = now();
   const p = act.payload;
-  if (!p) return '跳过无效操作';
+  if (!p) return '跳过无效操作（目标参数有误，未改动数据）';
+  const bookId = act.bookId || p.bookId || (activeBook() ? activeBook().id : '');
+  if (act.kind !== 'create_book' && (!bookId || !db.books.some(bk => bk.id === bookId && !bk.deleted))) {
+    return `已跳过：目标书籍《${act.bookTitle || ''}》未创建或不存在（若确认预览时取消了「新建书籍」勾选，其下内容会自动跳过）`;
+  }
   if (act.kind === 'set_book_outline') {
     const o = getOutline(bookId);
-    for (const [k, v] of Object.entries(p.sections)) o[k] = v;
-    if (p.clearUnmentioned) { for (const [k] of OUTLINE_FIELDS) if (!(k in p.sections)) o[k] = ''; }
+    for (const [k, v] of Object.entries(p.sections || {})) o[k] = v;
+    if (p.clearUnmentioned) { for (const [k] of OUTLINE_FIELDS) if (!(k in (p.sections || {}))) o[k] = ''; }
     o.updatedAt = nowTs; touchMeta();
-    return `全书大纲已更新（${Object.keys(p.sections).length} 个分区）`;
+    return `《${act.bookTitle || '当前书'}》全书大纲已更新（${Object.keys(p.sections || {}).length} 个分区）`;
   }
   if (act.kind === 'upsert_volume') {
-    let v = p.volumeId ? db.volumes.find(x => x.id === p.volumeId && !x.deleted) : null;
-    if (!v) { v = { id: uid(), bookId, title: p.title, goal: '', conflict: '', summary: '', sort: bookVolumes(bookId).length + 1, createdAt: nowTs, updatedAt: nowTs, deleted: false }; db.volumes.push(v); }
+    let v = p.volumeId ? db.volumes.find(x => x.id === p.volumeId && x.bookId === bookId && !x.deleted) : null;
+    if (!v && p.title) v = db.volumes.find(x => x.bookId === bookId && x.title === p.title && !x.deleted) || null;
+    if (!v) { v = { id: uid(), bookId, title: p.title || '新卷', goal: '', conflict: '', summary: '', sort: bookVolumes(bookId).length + 1, createdAt: nowTs, updatedAt: nowTs, deleted: false }; db.volumes.push(v); }
     v.title = p.title || v.title; if (p.goal !== undefined) v.goal = p.goal; if (p.conflict !== undefined) v.conflict = p.conflict; if (p.summary !== undefined) v.summary = p.summary;
     v.updatedAt = nowTs; touchMeta();
     return `已保存卷「${v.title}」`;
@@ -1673,7 +2218,8 @@ function executeWriteAction(act) {
   if (act.kind === 'batch_set_chapter_outlines') {
     let updated = 0, created = 0, skipped = 0;
     const items = p.items || [];
-    const defaultVol = (p.targetVolumeId && db.volumes.find(v => v.id === p.targetVolumeId && !v.deleted)) || bookVolumes(bookId)[0] || null;
+    const vols = bookVolumes(bookId);
+    const defaultVol = (p.targetVolumeId && vols.find(v => v.id === p.targetVolumeId)) || (p.targetVolumeTitle && (vols.find(v => v.title === p.targetVolumeTitle) || vols.find(v => v.title.includes(p.targetVolumeTitle)))) || vols[0] || null;
     let maxSort = orderedChapters(bookId).reduce((m, c) => Math.max(m, c.sort || 0), 0);
     for (const it of items) {
       const found = resolveWriteTargetChapter(bookId, it, p.matchBy || 'index');
@@ -1681,16 +2227,13 @@ function executeWriteAction(act) {
       if (!ch) {
         if (p.createMissingChapters === false) { skipped++; continue; }
         let targetVol = defaultVol;
-        if (defaultVol && p.matchBy === 'index' && it.chapterIndex) {
-          // 按序号比例或放到默认卷末尾，简单可靠放默认卷末尾
-        }
         maxSort += 1;
         ch = { id: uid(), bookId, volumeId: targetVol ? targetVol.id : null, title: it.title || ('第' + (orderedChapters(bookId).length + 1) + '章'), content: '', status: it.status || 'planned', sort: maxSort, outlineText: '', characters: '', scene: '', conflictPoint: '', hook: '', wordGoal: 2000, createdAt: nowTs, updatedAt: nowTs, deleted: false };
         db.chapters.push(ch); created++;
       } else updated++;
       ch.outlineText = it.outline || '';
-      if (it.title && !found.matched) ch.title = it.title;
-      if (it.title && found.matched && p.matchBy === 'title') ch.title = it.title;
+      // 更新已有章时：指定了 updateTitles，或原标题只是“第X章”占位时，顺带更新成更具体的标题
+      if (it.title && (p.updateTitles === true || !found.matched || p.matchBy === 'title' || /^第\s*\d+\s*章$/.test(ch.title || ''))) ch.title = it.title;
       if (it.characters !== undefined) ch.characters = it.characters;
       if (it.scene !== undefined) ch.scene = it.scene;
       if (it.conflictPoint !== undefined) ch.conflictPoint = it.conflictPoint;
@@ -1699,19 +2242,34 @@ function executeWriteAction(act) {
       ch.updatedAt = nowTs;
     }
     touchMeta();
-    return `细纲已写入：更新 ${updated} 章，新建占位 ${created} 章${skipped ? '，跳过未匹配 ' + skipped + ' 章' : ''}`;
+    return `《${act.bookTitle || '当前书'}》细纲已写入：更新 ${updated} 章，新建 ${created} 章${skipped ? '，跳过未匹配 ' + skipped + ' 章' : ''}`;
   }
   if (act.kind === 'create_chapter') {
-    let targetVol = p.volumeId ? db.volumes.find(v => v.id === p.volumeId && !v.deleted) : null;
+    let targetVol = p.volumeId ? db.volumes.find(v => v.id === p.volumeId && v.bookId === bookId && !v.deleted) : null;
+    const vols = bookVolumes(bookId);
+    const vt = p.volumeTitle || p.targetVolumeTitle;
+    if (!targetVol && vt) targetVol = vols.find(v => v.title === vt) || vols.find(v => v.title.includes(vt)) || null;
     const ordered = orderedChapters(bookId);
+    // 刚 create_book 自带的空第1章占位：直接用 create_chapter 写第1章时复用它，避免多出一章空“第1章”
+    const onlyPlaceholder = ordered.length === 1 && !ordered[0].content && !ordered[0].outlineText && /^第\s*1\s*章$/.test(ordered[0].title || '');
+    let ch;
+    if (onlyPlaceholder) {
+      ch = ordered[0];
+      ch.title = p.title; ch.outlineText = p.outline || ''; ch.content = p.content || '';
+      ch.status = p.status || (p.content ? 'draft' : 'planned'); ch.updatedAt = nowTs;
+      if (targetVol) ch.volumeId = targetVol.id;
+      ui.newlyCreatedChapterId = ch.id;
+      touchMeta();
+      return `已在《${act.bookTitle || '当前书'}》填入第1章《${ch.title}》（复用占位章，${chWords(ch.content)}字）`;
+    }
     let insertSort = ordered.length ? (ordered[ordered.length - 1].sort || 0) + 1 : 1;
-    if (!targetVol && ordered.length) targetVol = db.volumes.find(v => v.id === ordered[ordered.length - 1].volumeId) || bookVolumes(bookId)[0];
+    if (!targetVol && ordered.length) targetVol = db.volumes.find(v => v.id === ordered[ordered.length - 1].volumeId && !v.deleted) || vols[0];
     if (p.afterIndex) {
       const afterCh = ordered[Number(p.afterIndex) - 1];
-      if (afterCh) { insertSort = (afterCh.sort || 0) + 0.5; targetVol = db.volumes.find(v => v.id === afterCh.volumeId) || targetVol; orderedChapters(bookId).filter(c => (c.sort || 0) > (afterCh.sort || 0)).forEach(c => { c.sort = (c.sort || 0) + 1; c.updatedAt = nowTs; }); insertSort = (afterCh.sort || 0) + 1; }
+      if (afterCh) { targetVol = db.volumes.find(v => v.id === afterCh.volumeId && !v.deleted) || targetVol; ordered.filter(c => (c.sort || 0) > (afterCh.sort || 0)).forEach(c => { c.sort = (c.sort || 0) + 1; c.updatedAt = nowTs; }); insertSort = (afterCh.sort || 0) + 1; }
     }
     if (!targetVol) { targetVol = { id: uid(), bookId, title: '第一卷', goal: '', conflict: '', summary: '', sort: 1, createdAt: nowTs, updatedAt: nowTs, deleted: false }; db.volumes.push(targetVol); }
-    const ch = { id: uid(), bookId, volumeId: targetVol.id, title: p.title, content: p.content || '', status: p.status || (p.content ? 'draft' : 'planned'), sort: insertSort, outlineText: p.outline || '', characters: '', scene: '', conflictPoint: '', hook: '', wordGoal: 2000, createdAt: nowTs, updatedAt: nowTs, deleted: false };
+    ch = { id: uid(), bookId, volumeId: targetVol.id, title: p.title, content: p.content || '', status: p.status || (p.content ? 'draft' : 'planned'), sort: insertSort, outlineText: p.outline || '', characters: '', scene: '', conflictPoint: '', hook: '', wordGoal: 2000, createdAt: nowTs, updatedAt: nowTs, deleted: false };
     db.chapters.push(ch); touchMeta();
     ui.newlyCreatedChapterId = ch.id;
     return `已新增章节《${ch.title}》（${chWords(ch.content)}字）`;
@@ -1737,13 +2295,13 @@ function executeWriteAction(act) {
     ch.status = p.status; ch.updatedAt = nowTs; touchMeta(); return `《${ch.title}》状态已改为「${statusLabel(ch.status)}」`;
   }
   if (act.kind === 'upsert_character') {
-    let c = p.id ? db.characters.find(x => x.id === p.id) : visibleItems(db.characters).find(x => x.bookId === bookId && x.name === p.name);
+    let c = p.id ? db.characters.find(x => x.id === p.id && x.bookId === bookId) : visibleItems(db.characters).find(x => x.bookId === bookId && x.name === p.name);
     if (!c) { c = { id: uid(), bookId, name: p.name, aliases: '', gender: '', age: '', identity: '', appearance: '', personality: '', background: '', ability: '', relations: '', firstChapter: '', note: '', updatedAt: nowTs, createdAt: nowTs, deleted: false }; db.characters.push(c); }
     for (const k of ['name','aliases','gender','age','identity','appearance','personality','background','ability','relations','note']) if (p[k] !== undefined) c[k] = p[k];
     c.updatedAt = nowTs; touchMeta(); return `已保存人物卡「${c.name}」`;
   }
   if (act.kind === 'upsert_world_item') {
-    let w = p.id ? db.worldItems.find(x => x.id === p.id) : null;
+    let w = p.id ? db.worldItems.find(x => x.id === p.id && x.bookId === bookId) : visibleItems(db.worldItems).find(x => x.bookId === bookId && x.title === p.title);
     if (!w) { w = { id: uid(), bookId, category: p.category || '其他', title: p.title, content: p.content || '', createdAt: nowTs, updatedAt: nowTs, deleted: false }; db.worldItems.push(w); }
     else { w.category = p.category || w.category; w.title = p.title || w.title; w.content = p.content || ''; w.updatedAt = nowTs; }
     touchMeta(); return `已保存世界观词条「${w.title}」`;
@@ -1763,11 +2321,18 @@ async function applyMessageActions(msgId, selectedIds) {
   await createFullBackupSnapshot('AI 写入前自动备份');
   writeDiskSnapshot('AI写入前自动备份').catch(() => {});
   const results = [];
-  try {
-    for (const a of acts) results.push('• ' + executeWriteAction(a));
-  } catch (e) { results.push('执行中断：' + e.message); }
+  let switchBookAfterId = null;
+  ui.newlyCreatedChapterId = null;
+  for (const a of acts) {
+    try {
+      results.push('• ' + executeWriteAction(a));
+      if (a.switchBookAfter) switchBookAfterId = a.bookId;
+    } catch (e) { results.push('• 单项执行失败（已跳过，不影响其他项）：' + (e.message || e)); }
+  }
+  if (switchBookAfterId) safeSwitchActiveBook(switchBookAfterId);
   if (ui.newlyCreatedChapterId) {
-    openChapterTab(ui.newlyCreatedChapterId);
+    const ch = db.chapters.find(c => c.id === ui.newlyCreatedChapterId && !c.deleted);
+    if (ch) { state.activeBookId = ch.bookId; openChapterTab(ch.id); }
     ui.newlyCreatedChapterId = null;
   }
   msg.actionStatus = 'executed';
@@ -1776,7 +2341,7 @@ async function applyMessageActions(msgId, selectedIds) {
   // 保存并同步
   await flushDiskSave().catch(() => {});
   persistNow('ai_execute');
-  toast('AI 操作已写入书库并自动保存', 'ok');
+  toast('AI 操作已处理并自动保存（详见执行结果）', 'ok');
   renderAll();
   scheduleCloudSync('ai_tools');
 }
@@ -1810,6 +2375,7 @@ async function rawPostLLM(url, body, key, signal, useProxy) {
   return { status: res.status, ok: res.ok, j, txt };
 }
 async function callLLMOnce(messages, useTools, signal) {
+  ensureAiSchemasEnhanced();
   const key = await resolveAiKey();
   if (!key) throw new Error('NO_KEY');
   let base = (db.settings.aiBaseUrl || '').trim().replace(/\/+$/, '');
@@ -1820,20 +2386,25 @@ async function callLLMOnce(messages, useTools, signal) {
   const wantTools = useTools && window.__NO_TOOLS_MODELS__.indexOf(modelName) === -1;
   if (wantTools) { body.tools = AI_TOOL_SCHEMAS; body.tool_choice = 'auto'; }
   const useLocalProxy = isLocalServerMode();
-  let res = useLocalProxy ? await rawPostLLM(url, body, key, signal, true) : null;
-  if (!res) res = await rawPostLLM(url, body, key, signal, false);
-  // 部分免费小模型不支持原生 tools 参数：报错含 tool/function 时自动去掉 tools 重试，并用 JSON 动作块兜底
-  if (!res.ok && wantTools && (res.status === 400 || res.status === 422)) {
-    const em = (res.j && res.j.error && res.j.error.message) || (res.j && res.j.message) || res.txt || '';
-    if (/tool|function/i.test(em)) {
+  const sendCur = async () => { const r1 = useLocalProxy ? await rawPostLLM(url, body, key, signal, true) : null; return r1 || await rawPostLLM(url, body, key, signal, false); };
+  const errTextOf = r => (r.j && r.j.error && r.j.error.message) || (r.j && r.j.message) || r.txt || '';
+  let res = await sendCur();
+  // 部分免费小模型不支持原生 tools 参数：自动去掉 tools 重试，走 JSON 动作块模式
+  if (!res.ok && body.tools && (res.status === 400 || res.status === 422)) {
+    const em = errTextOf(res);
+    if (/tools|tool_calls|tool_choice|functions\b|tool 参数|不支持.*工具/i.test(em)) {
       if (window.__NO_TOOLS_MODELS__.indexOf(modelName) === -1) window.__NO_TOOLS_MODELS__.push(modelName);
       delete body.tools; delete body.tool_choice;
-      res = useLocalProxy ? await rawPostLLM(url, body, key, signal, true) : null;
-      if (!res) res = await rawPostLLM(url, body, key, signal, false);
+      res = await sendCur();
     }
   }
+  // 部分免费平台限制 max_tokens 上限（如最高 4096）：超限自动降档重试两次
+  for (let attempt = 0; attempt < 2 && !res.ok && (res.status === 400 || res.status === 422) && /max_tokens|max_completion_tokens/i.test(errTextOf(res)) && body.max_tokens > 2048; attempt++) {
+    body.max_tokens = body.max_tokens > 4096 ? 4096 : 2048;
+    res = await sendCur();
+  }
   if (!res.ok) {
-    let msg = (res.j && res.j.error && res.j.error.message) || (res.j && res.j.message) || (res.txt || '').slice(0, 220) || ('HTTP ' + res.status);
+    let msg = errTextOf(res).slice(0, 260) || ('HTTP ' + res.status);
     throw new Error(`HTTP ${res.status}：${msg}`);
   }
   const j = res.j;
@@ -1841,7 +2412,8 @@ async function callLLMOnce(messages, useTools, signal) {
   return j;
 }
 
-const AI_WRITE_KINDS = ['set_book_outline','upsert_volume','batch_set_chapter_outlines','create_chapter','write_chapter_content','rename_chapter','set_chapter_status','upsert_character','upsert_world_item','add_note'];
+const AI_WRITE_KINDS = ['set_book_outline','upsert_volume','batch_set_chapter_outlines','create_chapter','write_chapter_content','rename_chapter','set_chapter_status','upsert_character','upsert_world_item','add_note'].concat(EXT_WRITE_TOOL_NAMES);
+function isKnownAiToolName(name) { return AI_WRITE_KINDS.indexOf(name) !== -1 || isExtraImmediateTool(name) || ['get_book_overview','get_full_outline','get_chapter_detail','get_characters_list','get_world_list','get_local_proofread'].indexOf(name) !== -1; }
 function parseFallbackToolCalls(text) {
   const out = [], blocks = [];
   if (!text) return { calls: out, matchedBlocks: blocks };
@@ -1865,27 +2437,42 @@ function parseFallbackToolCalls(text) {
       const name = it.name || it.tool;
       if (!name) continue;
       let args = it.arguments !== undefined ? it.arguments : (it.parameters !== undefined ? it.parameters : (it.args || {}));
-      if (typeof args === 'string') { try { args = JSON.parse(args); } catch (e) { args = {}; } }
+      if (typeof args === 'string') { try { args = JSON.parse(args); } catch (e) { args = { __parse_failed: true }; } }
       if (!args || typeof args !== 'object') args = {};
-      normalized.push({ name: String(name), arguments: args });
+      if (isKnownAiToolName(String(name))) normalized.push({ name: String(name), arguments: args });
     }
     if (normalized.length) { out.push(...normalized); blocks.push(c.full); }
   }
   return { calls: out, matchedBlocks: blocks };
 }
 function looksLikeWriteRequest(text) {
-  return /(整理|写入|写到|填.*细纲|新增|新建|加一?章|加第|写第|写一?章|生成.*章|建.*人物|添加.*章|润色|改写|扩写|续写|插入正文|修改大纲|补充大纲|替换正文)/.test(String(text || ''));
+  return /(整理|写入|写到|填.*细纲|新增|新建|新开|建一?本书|建一本|加一?章|加第|写第|写一?章|生成.*章|搭.*骨架|开书|建.*人物|添加.*章|删除|删一?章|改名|改成|润色|改写|扩写|续写|插入正文|修改大纲|补充大纲|替换|改掉|修正|修.*错别字|一键.*错字)/.test(String(text || ''));
+}
+function looksLikeBlueprintRequest(text) {
+  return /(开书|新开|新建.*书|建一?本书|搭.*骨架|整本书|前\s*\d+\s*章|一整套|全套.*大纲|自动导演)/.test(String(text || ''));
 }
 function compactToolArgsHint() {
-  const names = AI_WRITE_KINDS.concat(['get_book_overview','get_full_outline','get_chapter_detail','get_characters_list','get_world_list','get_local_proofread']);
-  return AI_TOOL_SCHEMAS.filter(s => s.function && names.indexOf(s.function.name) !== -1).map(s => s.function.name + ' 参数=' + JSON.stringify(s.function.parameters)).join('\n');
+  return AI_TOOL_SCHEMAS.filter(s => s.function).map(s => s.function.name + ' 参数=' + JSON.stringify(stripSchemaDescriptions(s.function.parameters))).join('\n');
 }
 
 function buildContextBlockForAI() {
   const parts = [];
   const ch = currentChapter();
   const b = activeBook();
-  if (b) parts.push(`当前书籍：《${b.title}》（简介：${b.desc || '无'}）`);
+  const allBks = aiAllBooks();
+  if (allBks.length) parts.push(`【书库内全部书籍清单】${allBks.map(x => `《${x.title}》(${orderedChapters(x.id).length}章${x.id === state.activeBookId ? '，当前打开' : ''})`).join('、')}`);
+  if (b) parts.push(`当前书籍：《${b.title}》（ID: ${b.id}，简介：${b.desc || '无'}，题材：${b.genre || '未填'}）`);
+  // 参考 Sudowrite / Novelcrafter 的 Story Bible / Codex：随身自动带一份轻量设定索引，防人设和伏笔漂移
+  if (b) {
+    const vols = bookVolumes(b.id);
+    if (vols.length) parts.push('【分卷结构速览】' + vols.map(v => `${v.title}（目标：${(v.goal || '未填').slice(0, 40)}）`).join(' / '));
+    const fsList = visibleItems(db.foreshadows).filter(f => f.bookId === b.id && f.status !== 'resolved');
+    if (fsList.length) parts.push('【未回收伏笔（写作时注意别忘填坑）】' + fsList.slice(0, 12).map(f => `「${String(f.content || '').slice(0, 28)}」${f.planChapterLabel ? '(拟' + f.planChapterLabel + '收)' : ''}`).join('；'));
+    if (!ui.aiCtx.chars) {
+      const cs = visibleItems(db.characters).filter(c => c.bookId === b.id).slice(0, 25);
+      if (cs.length) parts.push('【人物卡索引】' + cs.map(c => `${c.name}(${c.identity || '身份未填'})`).join('、') + ' —— 需要性格/能力/关系细节可调用 get_characters_list');
+    }
+  }
   if (ui.aiCtx.body && ch) {
     let t = ch.content || '';
     if (t.length > 5000) t = t.slice(0, 2600) + '\n…[中段省略]…\n' + t.slice(-2300);
@@ -1900,7 +2487,7 @@ function buildContextBlockForAI() {
   }
   if (ui.aiCtx.chars && b) {
     const cs = visibleItems(db.characters).filter(c => c.bookId === b.id);
-    if (cs.length) parts.push('【人物卡】\n' + cs.map(c => `${c.name}（${c.identity || ''}）：${c.personality || ''} ${c.note || ''}`).join('\n'));
+    if (cs.length) parts.push('【人物卡详情】\n' + cs.map(c => `${c.name}（${c.identity || ''}）：性格${c.personality || ''} 能力${c.ability || ''} 关系${c.relations || ''} ${c.note || ''}`).join('\n'));
   }
   if (ui.aiCtx.sel && ui.pendingSelText) parts.push(`【用户当前在编辑器中选中的文字】\n${ui.pendingSelText}`);
   return parts.join('\n\n');
@@ -1941,23 +2528,74 @@ async function sendAiMessage(rawText, presetMode) {
   ui.aiAbort = controller;
   let totIn = 0, totOut = 0;
   const turnActions = [];
+  const toolTrace = [];
+  const failedSigs = new Set();
+  const turnCtx = { createdBooks: [], lastCreatedBookId: '', lastCreatedBookTitle: '' };
   try {
     const ctxBlock = buildContextBlockForAI();
     const history = visibleItems(db.aiMessages).filter(m => m.convId === conv.id && m.id !== userMsg.id && (m.role === 'user' || m.role === 'assistant')).slice(-12).map(m => ({ role: m.role, content: String(m.content || '').slice(0, 6000) }));
     const apiMsgs = [{ role: 'system', content: AI_SYSTEM_PROMPT }];
-    if (ctxBlock) apiMsgs.push({ role: 'system', content: '以下是当前工作台的相关上下文（供参考；需要更多信息时可调用读取工具）：\n\n' + ctxBlock });
+    if (ctxBlock) apiMsgs.push({ role: 'system', content: '以下是当前工作台的相关上下文（随身 Story Bible 与界面状态，供参考；需要更多信息时可调用读取工具）：\n\n' + ctxBlock });
     for (const hm of history) apiMsgs.push(hm);
     apiMsgs.push({ role: 'user', content: text });
 
-    let finalText = '', didForceRetry = false, noToolsHintAdded = false;
-    for (let round = 0; round < 8; round++) {
-      ui.aiStatusText = `模型思考与调用工具中（第 ${round + 1} 轮）…`;
+    const processOneTool = (fnName, args) => {
+      const sig = fnName + ':' + JSON.stringify(args || {});
+      if (failedSigs.has(sig)) return { resultObj: { error: '同样工具和参数刚才已经失败过了，已拦截重复无效调用。请先调 list_all_books / get_book_overview 核对真实书名与章号，或修改参数再试。' }, progress: 0 };
+      if (!isKnownAiToolName(fnName)) { failedSigs.add(sig); return { resultObj: { error: '未知工具 ' + fnName + '，请从可用工具列表里选择正确名称' }, progress: 0 }; }
+      if (AI_WRITE_KINDS.includes(fnName)) {
+        try {
+          if (args && args.__parse_failed) throw toolArgError('arguments 字符串不是合法 JSON（可能被截断），请重新传完整 JSON 对象');
+          const built = buildWriteActionsFromTool(fnName, args || {}, turnCtx) || [];
+          const bad = built.filter(a => a.kind === 'invalid' || (a.kind !== 'create_book' && !a.bookId) || (['write_chapter_content', 'rename_chapter', 'set_chapter_status'].indexOf(a.kind) !== -1 && a.payload && !a.payload.chapterId));
+          if (bad.length) throw toolArgError(bad.map(a => a.detail || a.label).join('；'));
+          if (!built.length) return { resultObj: { status: 'nothing_to_queue', note: '没有产生新的待确认项（可能内容为空或已完成）' }, progress: 0 };
+          let added = 0;
+          for (const a of built) {
+            const dup = turnActions.some(x => x.kind === a.kind && x.bookId === a.bookId && JSON.stringify(x.payload) === JSON.stringify(a.payload));
+            if (!dup) { turnActions.push(a); added++; }
+          }
+          const targetBooks = [...new Set(built.map(a => '《' + (a.bookTitle || '当前书') + '》'))].join('、');
+          toolTrace.push(`${fnName} → 整理出 ${built.length} 项预览（目标：${targetBooks}）`);
+          let note = '已生成预览卡片（尚未真正写入数据库，要等用户勾选确认才落库）。请继续完成用户的剩余写入任务（细纲每次 5~7 章分批连续调用，别中途停下），全部完成后用简短中文总结并提醒用户点击「确认执行选中项」。';
+          if (fnName === 'create_book') note = `《${args.title}》已排入新建预览队列（尚未落库）。若用户还需要大纲/分卷/人物/细纲，现在请继续直接调用对应工具——本轮后续不传 bookTitle 的写入会自动归入这本刚新建的书，不会写进旧书！`;
+          return { resultObj: { status: 'queued_for_user_confirmation', queuedCount: built.length, targetBook: targetBooks, note }, progress: added > 0 ? 1 : 0 };
+        } catch (err) {
+          failedSigs.add(sig);
+          toolTrace.push(`${fnName} 未执行（${String(err.message || err).slice(0, 50)}）`);
+          return { resultObj: { error: '该写入操作未生成预览：' + (err.message || err) }, progress: 0 };
+        }
+      }
+      // 读取 / 界面跳转类工具立即执行
+      try {
+        const r = runReadTool(fnName, args || {});
+        const ok = !(r && r.error);
+        if (!ok) failedSigs.add(sig);
+        const isNav = ['switch_book', 'open_chapter', 'open_workbench_view'].indexOf(fnName) !== -1 && ok;
+        toolTrace.push(`${fnName} → ${isNav ? '已切换界面' : (ok ? '已执行并返回结果' : String(r.error).slice(0, 50))}`);
+        return { resultObj: r, progress: ok ? 1 : 0 };
+      } catch (err) {
+        failedSigs.add(sig);
+        toolTrace.push(`${fnName} 异常：${String(err.message || err).slice(0, 50)}`);
+        return { resultObj: { error: err.message || String(err) }, progress: 0 };
+      }
+    };
+
+    const maxRounds = looksLikeBlueprintRequest(text) ? 16 : 10;
+    const fullBlueprintWant = looksLikeBlueprintRequest(text) && /(大纲|细纲|骨架|人物|设定|规划|章)/.test(text);
+    let finalText = '', didForceRetry = false, noToolsHintAdded = false, noProgressNudged = false, didBlueprintNudge = false, navSuccessCount = 0;
+
+    for (let round = 0; round < maxRounds; round++) {
+      ui.aiStatusText = `模型思考与调用工具中（第 ${round + 1} 轮，已整理 ${turnActions.length} 项预览）…`;
       renderAiStatusOnly();
       const modelName = db.settings.aiModel || 'deepseek-chat';
       const nativeToolsOn = window.__NO_TOOLS_MODELS__.indexOf(modelName) === -1;
       if (!nativeToolsOn && !noToolsHintAdded) {
         noToolsHintAdded = true;
-        apiMsgs.push({ role: 'user', content: '【系统补充：当前模型走 JSON 动作模式，不能原生调用工具】当你需要读取或修改工作台时，请不要在正文里复述原文，而是在回复里输出一个 ```json 代码块，格式为 {"name":"工具名","arguments":{参数JSON}}（一次可放多个不同工具名，或输出数组）。工具参数说明：\n' + compactToolArgsHint() });
+        apiMsgs.push({ role: 'user', content: '【系统补充：当前模型走 JSON 动作模式，不能原生调用 tools 参数】当你需要读取或修改工作台时，请在回复里输出一个 ```json 代码块，格式为 {"name":"工具名","arguments":{参数JSON}}（多个工具可连续输出多个 json 代码块或一个数组）。不要在代码块外复述用户原文。工具参数说明：\n' + compactToolArgsHint() });
+      }
+      if (round >= maxRounds - 2) {
+        apiMsgs.push({ role: 'user', content: '【轮次提醒】工具交互接近上限，请把剩余细纲用 1~2 次调用尽量补齐，然后立刻输出最终简短中文总结并提醒用户点击「确认执行选中项」，不要再开新话题。' });
       }
       const resp = await callLLMOnce(apiMsgs, true, controller.signal);
       const usage = resp.usage || {};
@@ -1967,86 +2605,80 @@ async function sendAiMessage(rawText, presetMode) {
       if (tcs.length) {
         if (msg.content) finalText = msg.content;
         apiMsgs.push({ role: 'assistant', content: msg.content || '', tool_calls: tcs });
-        let newWriteAdded = 0, hadReadTool = false, invalidArg = false;
+        let roundProgress = 0;
         for (const tc of tcs) {
           const fnName = tc.function && tc.function.name || '';
           let args = {}; let argErr = null;
           try { args = JSON.parse((tc.function && tc.function.arguments) || '{}'); } catch (e) { argErr = e.message; }
-          let resultObj;
-          if (argErr) { invalidArg = true; resultObj = { error: '工具参数 JSON 解析失败：' + argErr + '，请重新生成正确的参数' }; }
-          else {
-            if (AI_WRITE_KINDS.includes(fnName)) {
-              const acts = buildWriteActionsFromTool(fnName, args);
-              for (const a of acts) {
-                const dup = turnActions.some(x => x.kind === a.kind && JSON.stringify(x.payload) === JSON.stringify(a.payload));
-                if (!dup) { turnActions.push(a); newWriteAdded++; }
-              }
-              resultObj = { status: 'queued_for_user_confirmation', queuedCount: acts.length, note: '操作已进入待确认列表，尚未写入数据库。请在回复中告诉用户点击确认执行后生效，切勿声称已写入完成。' };
-            } else {
-              hadReadTool = true;
-              try { resultObj = runReadTool(fnName, args); } catch (e) { resultObj = { error: e.message }; }
-            }
+          let out;
+          if (argErr) {
+            out = { resultObj: { error: `工具参数 JSON 解析失败（${argErr}）。如果是输出太长被 max_tokens 截断，请把本批 items 数量减半（比如每次只传 4~5 章）重新调用！已排队的预览不受影响，不要重复已成功的批次。` }, progress: 0 };
+            toolTrace.push(`${fnName} 参数 JSON 被截断或格式错误，已要求模型缩小批次重发`);
+          } else {
+            out = processOneTool(fnName, args);
+            if (out.resultObj && out.resultObj.ok && ['switch_book', 'open_chapter', 'open_workbench_view'].indexOf(fnName) !== -1) navSuccessCount++;
           }
-          apiMsgs.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(resultObj) });
-          ui.aiStatusText = `已调用 ${fnName}…`;
+          roundProgress += out.progress;
+          apiMsgs.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(out.resultObj).slice(0, 24000) });
           renderAiStatusOnly();
         }
-        // 全部只是重复排队同一个写操作且没有新读取：直接收尾，避免空转多轮
-        if (!hadReadTool && !invalidArg && newWriteAdded === 0) break;
+        if (roundProgress === 0) {
+          if (!noProgressNudged && round < maxRounds - 1) { noProgressNudged = true; apiMsgs.push({ role: 'user', content: '刚才的调用未产生新进展（多为重复或参数有误）。请核对参数补齐未完成部分，或直接输出最终简短总结让用户确认预览，不要继续空转。' }); continue; }
+          if (finalText || turnActions.length || round >= 1) break;
+        }
         continue;
       }
       finalText = msg.content || '';
-      // 免费模型常在文本里输出 JSON 工具调用：支持 ```json 代码块、数组、tool_calls/actions 包装、字符串参数
+      // JSON 动作块兜底（不走原生 tools 的免费模型）：支持多代码块、数组、tool_calls/actions 包装
       const fb = parseFallbackToolCalls(finalText);
       if (fb.calls.length) {
-        const readResults = [];
-        let matchedWriteOrRead = false;
+        const fbResults = [];
+        let roundProgress = 0;
         for (const c of fb.calls) {
-          if (AI_WRITE_KINDS.includes(c.name)) {
-            try {
-              const acts = buildWriteActionsFromTool(c.name, c.arguments);
-              for (const a of acts) {
-                const dup = turnActions.some(x => x.kind === a.kind && JSON.stringify(x.payload) === JSON.stringify(a.payload));
-                if (!dup) turnActions.push(a);
-              }
-              readResults.push({ tool: c.name, status: 'queued_for_user_confirmation' });
-              matchedWriteOrRead = true;
-            } catch (e) { readResults.push({ tool: c.name, error: e.message }); matchedWriteOrRead = true; }
-          } else {
-            try { readResults.push({ tool: c.name, result: runReadTool(c.name, c.arguments) }); matchedWriteOrRead = true; }
-            catch (e) { readResults.push({ tool: c.name, error: e.message }); matchedWriteOrRead = true; }
-          }
+          const out = processOneTool(c.name, c.arguments);
+          roundProgress += out.progress;
+          if (out.resultObj && out.resultObj.ok && ['switch_book', 'open_chapter', 'open_workbench_view'].indexOf(c.name) !== -1) navSuccessCount++;
+          fbResults.push({ tool: c.name, result: out.resultObj });
         }
-        if (matchedWriteOrRead) {
-          for (const b of fb.matchedBlocks) finalText = finalText.split(b).join('');
-          finalText = finalText.replace(/\n{3,}/g, '\n\n').trim();
-          // 若只调了读取工具且还没整理出写入预览，把读到的数据回喂给模型继续整理
-          const onlyReads = fb.calls.every(c => !AI_WRITE_KINDS.includes(c.name)) && turnActions.length === 0 && round < 6;
-          if (onlyReads) {
-            apiMsgs.push({ role: 'assistant', content: finalText || '已读取资料，继续处理。' });
-            apiMsgs.push({ role: 'user', content: '【工具读取结果】' + JSON.stringify(readResults).slice(0, 12000) + '\n请继续：若是用户要求整理/写入，请直接输出写入工具的 JSON 动作块；完成后用简短中文说明整理好了哪些预览（勿复述原文）。' });
+        for (const b of fb.matchedBlocks) finalText = finalText.split(b).join('');
+        finalText = finalText.replace(/\n{3,}/g, '\n\n').trim();
+        // 工具执行完把结果回喂模型继续多步推进（支持免费小模型连续读→分批写→总结）
+        if (round < maxRounds - 1) {
+          apiMsgs.push({ role: 'assistant', content: finalText || '（已调用工具）' });
+          if (roundProgress === 0 && noProgressNudged) {
+            // 已连续无进展，收尾
+          } else {
+            if (roundProgress === 0) noProgressNudged = true;
+            apiMsgs.push({ role: 'user', content: '【工具执行结果】' + JSON.stringify(fbResults).slice(0, 16000) + '\n请根据结果继续：若还有未完成的读取、新建书、大纲、细纲（每次5~7章分批）或人物写入，请继续输出对应的 ```json 动作块；若用户要的所有预览都已生成，请直接输出一段简短中文总结并提醒用户点击「确认执行选中项」（不要再输出重复的 JSON 代码块，也不要复述原文）。' });
             continue;
           }
-          if (!finalText) finalText = '我已经为你整理好了以下修改预览，请在下方勾选确认后点击「确认执行选中项」生效（执行前会自动备份）。';
         }
+        if (!finalText) finalText = turnActions.length ? `已为你整理出 ${turnActions.length} 项操作预览，请在下方勾选确认后点击「确认执行选中项」生效（执行前会自动备份）。` : '';
       }
-      // 免费模型常见的“只把原文复述一遍 / 口头答应却没调工具”：自动纠正重试 1 次
-      if (!turnActions.length && !didForceRetry && looksLikeWriteRequest(text)) {
+      // 只生成了空新书壳、用户却要求搭骨架：自动提醒它继续把大纲/细纲补齐一次
+      if (!didBlueprintNudge && fullBlueprintWant && turnActions.some(a => a.kind === 'create_book') && !turnActions.some(a => a.kind === 'set_book_outline' || a.kind === 'batch_set_chapter_outlines') && round < maxRounds - 1) {
+        didBlueprintNudge = true;
+        apiMsgs.push({ role: 'assistant', content: (finalText || '新书已准备创建').slice(0, 2000) });
+        apiMsgs.push({ role: 'user', content: '【继续完成开书骨架】用户要的不只是建一个空书名，还要大纲/分卷/人物/细纲骨架！新书壳已在待确认预览里，请现在立刻继续调用 set_book_outline、upsert_volume、upsert_character 和 batch_set_chapter_outlines（不传 bookTitle 会自动归入刚建的新书，细纲每次5~7章分批连续调），全部生成后最后再做简短总结。' });
+        continue;
+      }
+      // 写操作但模型只回了文字/复述原文：自动纠正重试 1 次（已立即执行过导航跳转的不误伤）
+      if (!turnActions.length && !didForceRetry && looksLikeWriteRequest(text) && !(navSuccessCount > 0 && !/(写|整理|填入|大纲|细纲|建|加|改|删)/.test(text))) {
         didForceRetry = true;
         apiMsgs.push({ role: 'assistant', content: (finalText || '好的').slice(0, 3000) });
-        apiMsgs.push({ role: 'user', content: '【系统纠正】你刚才没有执行任何工具调用，只回复了文字。用户明确要求修改工作台模块，禁止把原文复述一遍、禁止口头声称已写入。请立刻调用对应写入工具；若你不支持原生工具，请只输出一个 ```json 代码块：{"name":"工具名","arguments":{...}}，不要在代码块外重复用户原文。' });
-        ui.aiStatusText = '模型未执行写入操作，正在自动提醒它调用工具…';
+        apiMsgs.push({ role: 'user', content: '【系统纠正】你刚才没有执行任何工具调用，只回复了文字。用户明确要求实际操作工作台，禁止复述原文、禁止口头声称已写入或说做不到。若新建书请立刻调用 create_book；整理大纲/细纲请立刻调用 set_book_outline / batch_set_chapter_outlines；若不支持原生工具就输出一个 ```json 代码块 {"name":"工具名","arguments":{...}}。' });
+        ui.aiStatusText = '模型刚才只回了文字未执行，正在自动提醒它调用工具…';
         renderAiStatusOnly();
         continue;
       }
       break;
     }
     recordAiUsage(totIn, totOut);
-    if (!finalText.trim()) finalText = turnActions.length ? `我已根据你的要求整理好 ${turnActions.length} 项操作，请在下方预览确认后点击执行（执行前会自动备份，可反悔）。` : '模型这次没有返回具体内容，请换个说法再试一次。';
-    if (!turnActions.length && looksLikeWriteRequest(text)) {
-      finalText += '\n\n---\n提示：当前模型这轮只回了文字没执行写入。你可以：①直接换下方「免费本地拆章进细纲」按钮（0 消耗、保证按章写入）；②在「接口设置」换「魔搭免费 Qwen3.8-27B」或 DeepSeek（工具调用更稳）。';
+    if (!finalText.trim()) finalText = turnActions.length ? `我已根据你的要求整理出 ${turnActions.length} 项操作预览，请在下方勾选确认后点击「确认执行选中项」生效（执行前会自动备份，可反悔）。` : '模型这次没有返回具体内容，请换个说法再试一次。';
+    if (!turnActions.length && navSuccessCount === 0 && looksLikeWriteRequest(text)) {
+      finalText += '\n\n---\n提示：当前模型这轮最终只回了文字没生成可执行预览。你可以：①直接再发一句“请立刻调用工具执行，别只回文字”；②换下方「免费整理原文进细纲」按钮（0 消耗、本地按章解析）；③在「接口设置」换「魔搭免费 Qwen3.8-27B」或 DeepSeek。';
     }
-    const aiMsg = { id: uid(), convId: conv.id, role: 'assistant', content: finalText, actions: turnActions, actionStatus: turnActions.length ? 'pending' : 'none', usage: { in: totIn, out: totOut }, createdAt: now(), updatedAt: now() };
+    const aiMsg = { id: uid(), convId: conv.id, role: 'assistant', content: finalText, actions: turnActions, actionStatus: turnActions.length ? 'pending' : 'none', toolTrace: toolTrace.slice(0, 40), usage: { in: totIn, out: totOut }, createdAt: now(), updatedAt: now() };
     db.aiMessages.push(aiMsg);
     conv.updatedAt = now(); touchMeta();
     persistNow('ai_reply');
@@ -2061,13 +2693,47 @@ async function sendAiMessage(rawText, presetMode) {
       else if (msg.includes('429') || msg.toLowerCase().includes('rate limit')) msg = `免费接口触发限流（429）：${msg}\n免费模型有每分钟调用次数/Token 上限，稍等 30–60 秒再发一次即可；也可在「接口设置」换另一个免费平台（魔搭 ↔ 硅基流动互备）。`;
       else if (msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('Load failed')) msg = `网络请求失败（跨域或网络不通）：${msg}\n若是智谱接口：它不允许手机浏览器直接跨域调用，电脑端请确认本地服务已更新（本地会自动走本机中转），iPhone 手机端请在「接口设置」选「魔搭免费」或「硅基流动免费」（这两个电脑手机都已实测跨域直通）。`;
     }
-    db.aiMessages.push({ id: uid(), convId: conv.id, role: 'assistant', content: msg + (turnActions.length ? `\n\n（在报错前模型已生成了 ${turnActions.length} 项预览，你可以选择执行或取消）` : ''), actions: turnActions, actionStatus: turnActions.length ? 'pending' : 'none', createdAt: now(), updatedAt: now() });
+    db.aiMessages.push({ id: uid(), convId: conv.id, role: 'assistant', content: msg + (turnActions.length ? `\n\n（在报错前模型已生成了 ${turnActions.length} 项预览，你可以选择执行或取消）` : ''), actions: turnActions, actionStatus: turnActions.length ? 'pending' : 'none', toolTrace: toolTrace.slice(0, 40), createdAt: now(), updatedAt: now() });
     touchMeta(); persistNow('ai_err');
   } finally {
     ui.aiBusy = false; ui.aiStatusText = ''; ui.aiAbort = null;
     renderAiPanelBodyOnly();
     renderStatusbar();
   }
+}
+
+function openAiBlueprintModal() {
+  const b = activeBook();
+  showModal({
+    title: '🎬 AI 开新书 / 一键搭故事骨架',
+    body: `<div class="field"><label>写到哪里</label><select class="input" id="bp-target"><option value="new">＋ 新建一本书（不会动你现在这本书）</option><option value="current">整理进当前打开的书（《${esc(b ? b.title : '')}》）</option></select></div>
+      <div class="grid-cards" style="grid-template-columns:1.4fr 1fr;gap:10px">
+        <div class="field"><label>书名（留空让 AI 根据创意起名）</label><input class="input" id="bp-title" placeholder="例如：永夜急诊 / 剑来人间"></div>
+        <div class="field"><label>题材</label><input class="input" id="bp-genre" placeholder="如：末世危机 / 玄幻修仙 / 悬疑"></div>
+      </div>
+      <div class="field"><label>故事想法 / 已有大纲细纲素材（写几句也行，整段粘贴也行）</label><textarea class="textarea" id="bp-idea" rows="7" placeholder="例如：主角是急诊科夜班医生，发现一种病毒会让人失去痛觉变成怪物，旧同事三天前曾给他发过预警短信……&#10;把你之前的整体大纲、细纲直接粘在这里也行。"></textarea></div>
+      <div class="grid-cards" style="grid-template-columns:1fr 2fr;gap:10px">
+        <div class="field"><label>这次拆几章细纲</label><input class="input" id="bp-n" type="number" min="1" max="40" value="10"></div>
+        <div class="field"><label>风格/要求补充（可选）</label><input class="input" id="bp-extra" placeholder="如：黄金三章快节奏强冲突、多反转、少注水"></div>
+      </div>`,
+    buttons: [
+      { text: '取消' },
+      { text: '让 AI 生成完整骨架预览', primary: true, onClick: (body) => {
+        const target = body.querySelector('#bp-target').value;
+        const title = body.querySelector('#bp-title').value.trim();
+        const genre = body.querySelector('#bp-genre').value.trim();
+        const idea = body.querySelector('#bp-idea').value.trim();
+        const n = Math.min(40, Math.max(1, Number(body.querySelector('#bp-n').value) || 10));
+        const extra = body.querySelector('#bp-extra').value.trim();
+        if (!idea && !title) { toast('请至少写个书名或一句话想法', 'err'); return false; }
+        const prompt = target === 'new'
+          ? `请帮我【新建一本书并搭建完整故事骨架】，严格按以下顺序连续调用工具，中途不要停下来问我，全部生成预览后最后统一给我一段简短总结并提醒点「确认执行选中项」：\n1. 先调 create_book 建书（书名：${title || '请你根据题材和创意起一个响亮贴切的书名'}${genre ? '，题材：' + genre : ''}，简介提炼自下方创意）。\n2. 调 set_book_outline 把全书大纲拆进对应分区（logline 一句话梗概、sellingPoints 核心卖点/金手指、worldview 世界观/力量或危机体系、mainPlot 主线脉络与起承转合、subPlots 支线感情线、charactersRelation 人物关系、ending 结局走向），务必遵守下方我给的原始设定，别乱改。\n3. 按故事规模调 upsert_volume 规划 2~4 卷（写清每卷 goal、conflict、summary），并调 upsert_character 建 4~8 张核心人物卡（主角、重要配角、反派，写清性格、动机、能力/职业、人物关系）。\n4. 用 batch_set_chapter_outlines 写出前 ${n} 章细纲：【每次传 5~6 章 items 分多批连续调用直到写满 ${n} 章】，每条 items 带准确的 chapterIndex（1~${n}）、title（有吸引力的章节标题）、outline（100~200字具体剧情、冲突、爽点、章末钩子，不要一句话空话）、hook。\n5. 注意：所有写入工具本轮后续都不要传 bookTitle（系统会自动归入刚建的新书），也绝对不要在正文里复述我发来的原文。\n\n【风格要求】${extra || '网文黄金开篇，节奏紧凑，冲突明确，去AI腔，设定自洽'}\n【我的核心创意/原始素材】\n${idea || '按书名发挥，给我一个设定新颖、逻辑自洽的故事方向'}`
+          : `请基于我提供的素材，把【当前这本书《${b ? b.title : ''}》】的故事骨架整理并写入对应模块（必须实际调用工具，禁止复述原文冒充写入）：\n1. 先按需读取现有 get_full_outline / get_book_overview 避免重复；用 set_book_outline 更新整理后的全书大纲分区（忠实我的原设定）。\n2. 按需 upsert_volume 规划分卷，按需 upsert_character 补充核心人物卡。\n3. 用 batch_set_chapter_outlines 写入细纲（按 chapterIndex 对应更新已有章或新建缺失章，每次 5~7 章 items 分批连续调用，写满前 ${n} 章或素材对应的全部章数）。\n全部生成预览后简短总结并提醒点「确认执行选中项」。\n【要求】${extra || '保持我的剧情与人设，梳理节奏与钩子，去AI腔'}\n【原始素材】\n${idea || '（用户未另贴素材，请结合当前书已有设定完善）'}`;
+        if (window.innerWidth <= 900) { document.body.classList.add('right-drawer-open'); document.body.classList.remove('left-drawer-open'); }
+        sendAiMessage(prompt);
+      } }
+    ]
+  });
 }
 
 
@@ -2706,7 +3372,7 @@ function renderAiPanel(container) {
         <div class="row" style="gap:4px">
           <button class="tool-btn" id="ai-key-cfg" style="font-size:11px;padding:2px 6px">接口设置</button>
           <button class="tool-btn" id="ai-new-conv" style="font-size:11px;padding:2px 6px">新对话</button>
-          ${convs.length > 1 ? `<select class="tool-select" id="ai-conv-sel" style="font-size:11px;max-width:92px;padding:2px">${convs.map(c => `<option value="${c.id}" ${c.id === ui.aiConvId ? 'selected' : ''}>${esc(c.title)}</option>`).join('')}</select>` : ''}
+          ${convs.length > 1 || (conv && !convs.some(c => c.id === conv.id)) ? `<select class="tool-select" id="ai-conv-sel" style="font-size:11px;max-width:92px;padding:2px">${(conv && !convs.some(c => c.id === conv.id) ? [conv, ...convs] : convs).map(c => `<option value="${c.id}" ${c.id === ui.aiConvId ? 'selected' : ''}>${esc(c.title)}</option>`).join('')}</select>` : ''}
         </div>
       </div>
       <div class="muted mt8" id="ai-status-txt" style="min-height:16px;font-size:11px">${esc(ui.aiStatusText || '')}</div>
@@ -2723,6 +3389,12 @@ function renderAiPanel(container) {
         <button class="chip ai-send-chip" data-preset="outline">整理大纲</button>
         <button class="chip ai-send-chip" data-preset="co">整理细纲</button>
         <button class="chip ai-send-chip" data-preset="proof" style="color:var(--green);border-color:var(--green)">免费整理原文进细纲</button>
+      </div>
+      <div class="row" style="gap:4px;margin-top:5px">
+        <button class="chip ai-send-chip" data-preset="newbook" style="color:var(--accent);border-color:var(--accent);font-weight:600">🎬 开新书/搭骨架</button>
+        <button class="chip ai-send-chip" data-preset="fixtypos">一键修错别字</button>
+        <button class="chip ai-send-chip" data-preset="health">全书体检</button>
+        <button class="chip ai-send-chip" data-preset="searchkw">搜线索</button>
       </div>
     </div>
     <div class="ai-input-box">
@@ -2752,16 +3424,20 @@ function renderAiPanel(container) {
   container.querySelectorAll('[data-preset]').forEach(btn => btn.onclick = () => {
     const k = btn.dataset.preset; const ch = currentChapter();
     if (k === 'proof') { openFreeParserModal(lastLongUserText() || ''); return; }
+    if (k === 'newbook') { openAiBlueprintModal(); return; }
+    if (k === 'fixtypos') { sendAiMessage('请调用 apply_proofread_fixes 帮我修复当前这本书里的错别字和重复叠字，生成批量修正预览（默认只修错别字和重复字词，不要改动我的剧情句子和对话表达）。修好后提醒我确认执行。'); return; }
+    if (k === 'health') { sendAiMessage('请帮我做一次全书体检：调用 get_manuscript_health、get_foreshadow_list、get_characters_list 获取真实数据，然后从①字数与细纲完整度、②人物出场与人设一致性（谁很久没出场或人物卡建了却没出场）、③伏笔挖坑与回收提醒、④重名章节或剧情结构问题 四个方面给我一份简洁、具体、可操作的编辑诊断清单。这次只给诊断建议，不要擅自修改我的正文。'); return; }
     let p = '';
     if (k === 'polish') {
       const snippet = ui.pendingSelText || (ch ? (ch.content || '').slice(-500) : '');
       if (!snippet.trim()) { toast('本章暂无正文，可先写几句或选中一段', 'err'); return; }
       ui.pendingSelText = snippet;
-      p = `请润色《${ch ? ch.title : ''}》这段正文：不改剧情和人物对话核心内容，去掉AI腔、更口语化有张力。完成后用 write_chapter_content 的 mode=append 追加在末尾作为参考，或只给我预览让我复制。原文：\n${snippet}`;
-    } else if (k === 'continue') p = ch ? `请根据《${ch.title}》的现有正文和本章细纲，顺着当前情节往后接着写约500字正文草稿（保持林辰人设与原作风，不写总结性大话），用 write_chapter_content 的 mode='append' 追加到本章末尾供我确认。` : '请用 write_chapter_content 帮我续写本章正文。';
-    else if (k === 'nextch') p = '请在全书末尾用 create_chapter 往下新增一章，标题和细纲根据全书大纲和已有章节往后合理推进一章，正文先留空。';
+      p = `请润色《${ch ? ch.title : ''}》这段正文：不改剧情和人物对话核心内容，去掉AI腔、更口语化有张力。完成后用 write_chapter_content 的 mode=append 追加在末尾作为候选稿让我对比挑选（不要覆盖我原稿）。原文：\n${snippet}`;
+    } else if (k === 'continue') p = ch ? `请先读取本章上下文和人物卡，根据《${ch.title}》的现有正文和本章细纲，顺着当前情节往后接着写约500字正文草稿（严格保持人物人设和本书文风，口语化有画面感，不写总结性大话），用 write_chapter_content 的 mode='append' 追加到本章末尾生成候选预览供我确认。` : '请用 write_chapter_content 帮我续写本章正文。';
+    else if (k === 'nextch') p = '请在当前这本书末尾用 create_chapter 往下新增一章，标题和细纲根据全书大纲和已有章节往后合理推进一章，正文先留空。';
     else if (k === 'outline') p = '请把我刚发给你的整体大纲（或者我们对话里的大纲内容）整理归纳成7个分区内容，调用 set_book_outline 写入全书大纲对应分区，不要照抄原文复述一遍。';
-    else if (k === 'co') p = '请把我前面发给你的细纲内容逐章整理好，调用 batch_set_chapter_outlines 写进细纲总表（按章节序号对应，缺的章自动新建）。';
+    else if (k === 'co') p = '请把我前面发给你的细纲内容逐章整理好，调用 batch_set_chapter_outlines 写进细纲总表（按章节序号对应，缺的章自动新建，每次5~8章分批调用）。';
+    else if (k === 'searchkw') p = '帮我在全书正文、细纲和人物设定里搜一下「';
     inp.value = p; inp.focus();
   });
 }
@@ -2788,14 +3464,14 @@ function renderAiMessagesList() {
   let html = '';
   if (!msgs.length) {
     html += `<div class="card" style="margin:4px;padding:12px;font-size:12px;line-height:1.8">
-      <b style="font-size:13px">👋 你好，我是能直接动手操作这本书的 AI</b><br>
-      你可以直接吩咐我做：<br>
-      ①「把这个整体大纲写进全书大纲」→ 自动填进对应分区<br>
-      ②「把这份细纲按章整理到细纲表，缺的章自动建」→ 拆章入表<br>
-      ③「往后新增一章并写细纲」「给第三章补细纲」<br>
-      ④「把刚发的人物设定整理成人物卡」<br>
-      <span class="muted">所有写操作我都会先列出<b>预览清单</b>，你点确认后才会改数据库（并自动备份到时光机）。</span><br>
-      <span class="muted">没配置模型 Key？点右上角「接口设置」选「魔搭免费」或「硅基流动免费」按指引领免费 Key。贴好格式的「第X章」原文也可以直接点用户消息下的绿色按钮免费拆章（0消耗）。</span>
+      <b style="font-size:13px">👋 我是能直接动手操作整个书库的 AI</b><br>
+      你可以直接对我说人话：<br>
+      ①「新开一本书叫《XX》，题材悬疑，帮我写好大纲、分 3 卷、前 10 章细纲和主角人物卡」<br>
+      ②「切到《急诊末日》并打开第 2 章」「打开人物卡页面」「删掉第 4 章」<br>
+      ③「把这份大纲/细纲写进对应模块」「往后新增一章」「把第 3 章正文润色一下」<br>
+      ④「帮我把全书的错别字改掉」「把主角名字林辰全改成林晨」「全书搜一下那把钥匙在哪章出现过」<br>
+      ⑤点下方「🎬 开新书/搭骨架」填几句话一键出全套骨架；「全书体检」查人设和未回收伏笔。<br>
+      <span class="muted">查资料/跳转界面立即执行；<b>所有改动书稿的写操作</b>都会先列<b>预览清单</b>（标清写进哪本书），你点确认后才落库，且自动备份到时光机/回收站可反悔。</span>
     </div>`;
   }
   const priceIn = Number(db.settings.aiPriceIn || 0), priceOut = Number(db.settings.aiPriceOut || 0);
@@ -2803,11 +3479,15 @@ function renderAiMessagesList() {
     const isUser = m.role === 'user';
     const canParse = isUser && m.content.length > 60 && (/第[0-9零一二三四五六七八九十百千万]+\s*章/.test(m.content) || m.content.split('\n').length > 6);
     let inner = `<div style="white-space:pre-wrap">${esc(m.content)}</div>`;
+    if (m.toolTrace && m.toolTrace.length) {
+      inner += `<details class="mt8" style="font-size:11px;color:var(--muted)"><summary style="cursor:pointer">🔧 本次实际执行动作记录（${m.toolTrace.length} 步，点看明细）</summary><div style="margin-top:4px;padding:6px 8px;background:var(--panel-bg);border-radius:6px;line-height:1.7">${m.toolTrace.map(t => `<div>• ${esc(t)}</div>`).join('')}</div></details>`;
+    }
     if (m.actions && m.actions.length && m.actionStatus !== 'none') {
       if (m.actionStatus === 'pending') {
         inner += `<div class="action-card mt8"><div class="row-between mb8"><b style="color:var(--accent)">待执行修改预览（勾选后确认）</b><span class="badge">共 ${m.actions.length} 项</span></div>`;
         m.actions.forEach((a, i) => {
-          inner += `<label class="action-row" style="cursor:pointer"><input type="checkbox" class="act-chk" data-msg="${m.id}" value="${a.id}" checked style="margin-top:3px"><div style="flex:1;min-width:0"><div><b>${esc(a.label)}</b></div>${a.detail ? `<details><summary class="muted" style="cursor:pointer;font-size:11px">展开预览内容</summary><div class="action-detail">${esc(a.detail)}</div></details>` : ''}</div></label>`;
+          const bookBadge = a.bookTitle ? `<span class="badge ${a.bookId === (b ? b.id : '') ? 'gray' : 'green'}" style="font-weight:400;margin-left:4px">${a.bookId === (b ? b.id : '') ? '写入当前书' : '目标书：《' + esc(a.bookTitle) + '》'}</span>` : '';
+          inner += `<label class="action-row" style="cursor:pointer"><input type="checkbox" class="act-chk" data-msg="${m.id}" value="${a.id}" checked style="margin-top:3px"><div style="flex:1;min-width:0"><div><b>${esc(a.label)}</b> ${bookBadge}</div>${a.detail ? `<details><summary class="muted" style="cursor:pointer;font-size:11px">展开预览内容</summary><div class="action-detail">${esc(a.detail)}</div></details>` : ''}</div></label>`;
         });
         inner += `<div class="row mt8" style="justify-content:flex-end"><button class="tool-btn" data-cancelacts="${m.id}">取消这批</button><button class="tool-btn primary" data-runacts="${m.id}">确认执行选中项</button></div></div>`;
       } else if (m.actionStatus === 'executed') {
