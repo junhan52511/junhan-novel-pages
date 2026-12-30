@@ -1208,6 +1208,26 @@ function setSyncStatusText(txt) {
   window._syncStatusMsg = txt;
   const el = document.getElementById('sync-status-txt');
   if (el) el.textContent = txt;
+  try {
+    if (typeof window.innerWidth === 'number' && window.innerWidth <= 767) {
+      let b = document.getElementById('sync-mobile-badge');
+      if (!b) {
+        b = document.createElement('div');
+        b.id = 'sync-mobile-badge';
+        b.style.cssText = 'position:fixed;right:10px;bottom:76px;z-index:600;font-size:11px;line-height:1.4;padding:4px 9px;border-radius:8px;background:rgba(255,252,245,.96);border:1px solid #d8cdb8;box-shadow:0 2px 8px rgba(0,0,0,.08);pointer-events:none;max-width:76vw;';
+        document.body.appendChild(b);
+      }
+      clearTimeout(window.__syncBadgeHideTimer);
+      if (txt.indexOf('云端已同步') !== -1 || txt.indexOf('云端已是最新') !== -1) {
+        b.style.color = '#2f6b3a'; b.style.display = 'block'; b.textContent = txt;
+        window.__syncBadgeHideTimer = setTimeout(() => { if (b) b.style.display = 'none'; }, 5000);
+      } else if (txt.indexOf('正在') !== -1) {
+        b.style.color = '#7a4b22'; b.style.display = 'block'; b.textContent = txt;
+      } else {
+        b.style.color = '#a8322a'; b.style.display = 'block'; b.textContent = txt;
+      }
+    }
+  } catch (e) {}
 }
 
 async function ghFetch(pathname, opts, cfgOverride) {
