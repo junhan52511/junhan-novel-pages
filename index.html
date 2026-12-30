@@ -1170,7 +1170,10 @@ async function ghFetch(pathname, opts, cfgOverride) {
     const headers = { 'Authorization': 'Bearer ' + cfg.token, 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
     let body;
     if (opts && opts.json !== undefined) { headers['Content-Type'] = 'application/json; charset=utf-8'; body = JSON.stringify(opts.json); }
-    const res = await fetch('https://api.github.com' + pathname, { method: (opts && opts.method) || 'GET', headers, body, signal: controller.signal });
+    const isGet = !opts || !opts.method || opts.method === 'GET';
+    if (isGet) headers['Cache-Control'] = 'no-cache';
+    const url = 'https://api.github.com' + pathname + (isGet ? (pathname.indexOf('?') !== -1 ? '&' : '?') + '_jhcb=' + Date.now() + Math.floor(Math.random() * 1e4) : '');
+    const res = await fetch(url, { method: (opts && opts.method) || 'GET', headers, body, signal: controller.signal, cache: isGet ? 'no-store' : 'default' });
     const txt = await res.text();
     let json = null; try { json = txt ? JSON.parse(txt) : null; } catch (e) { json = { message: txt.slice(0, 200) }; }
     if (!res.ok) {
@@ -1189,7 +1192,13 @@ async function readRemoteDb(cfgOverride) {
   const branch = cfg.branch || 'main';
   try {
     const r = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/db.json?ref=${encodeURIComponent(branch)}`, null, cfg);
-    const raw = b64DecodeUtf8(r.content || '');
+    let b64 = r.content || '';
+    // 兼容书稿变大（>1MB）时 Contents 接口不内联返回 content 的情况：回退走 Git Blobs 接口按 sha 拉全文
+    if (!b64 && r.sha) {
+      const blob = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/git/blobs/${encodeURIComponent(r.sha)}`, null, cfg);
+      b64 = (blob && blob.content) || '';
+    }
+    const raw = b64DecodeUtf8(b64);
     return { data: JSON.parse(raw), sha: r.sha, exists: true };
   } catch (e) {
     if (e.status === 404) return { data: null, sha: null, exists: false };
