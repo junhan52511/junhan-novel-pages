@@ -1479,6 +1479,7 @@ function openConnectPackModal() {
 
 /* ==== module: ai_agent.js ==== */
 /* ================= 能操作工作台的 AI Agent（工具调用 + 预览确认写入） ================= */
+window.__NO_TOOLS_MODELS__ = window.__NO_TOOLS_MODELS__ || [];
 const AI_SYSTEM_PROMPT = `你是「俊晗小说工作台」里的内置写作与操作助手。你和普通聊天机器人不同：你拥有直接操作这本书工作台数据的工具（tools）。
 
 【最重要的执行规则】
@@ -1793,23 +1794,91 @@ function recordAiUsage(promptTokens, completionTokens) {
   db.dailyStats[k2] = (db.dailyStats[k2] || 0) + (completionTokens || 0);
 }
 
+async function rawPostLLM(url, body, key, signal, useProxy) {
+  if (useProxy) {
+    try {
+      const r = await fetch('/api/local/ai-proxy', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseUrl: url, payload: body, apiKey: key }), signal });
+      const txt = await r.text();
+      if ((r.status === 404 && txt.indexOf('接口不存在') !== -1) || (r.status === 403 && txt.indexOf('白名单') !== -1)) return null; // 兼容未升级旧服务或非白名单自定义地址
+      let j = null; try { j = JSON.parse(txt); } catch (e) {}
+      return { status: r.status, ok: r.ok, j, txt };
+    } catch (e) { return null; }
+  }
+  const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key }, body: JSON.stringify(body), signal });
+  const txt = await res.text();
+  let j = null; try { j = JSON.parse(txt); } catch (e) {}
+  return { status: res.status, ok: res.ok, j, txt };
+}
 async function callLLMOnce(messages, useTools, signal) {
   const key = await resolveAiKey();
   if (!key) throw new Error('NO_KEY');
   let base = (db.settings.aiBaseUrl || '').trim().replace(/\/+$/, '');
   if (!base) throw new Error('未配置模型接口地址 Base URL');
   const url = /\/chat\/completions$/.test(base) ? base : base + '/chat/completions';
-  const body = { model: db.settings.aiModel || 'deepseek-chat', messages, temperature: db.settings.aiTemperature ?? 0.7, max_tokens: Math.min(Number(db.settings.aiMaxTokens) || 4096, 32768), stream: false };
-  if (useTools) { body.tools = AI_TOOL_SCHEMAS; body.tool_choice = 'auto'; }
-  const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key }, body: JSON.stringify(body), signal });
-  const txt = await res.text();
-  let j = null; try { j = JSON.parse(txt); } catch (e) {}
+  const modelName = db.settings.aiModel || 'deepseek-chat';
+  const body = { model: modelName, messages, temperature: db.settings.aiTemperature ?? 0.7, max_tokens: Math.min(Number(db.settings.aiMaxTokens) || 4096, 32768), stream: false };
+  const wantTools = useTools && window.__NO_TOOLS_MODELS__.indexOf(modelName) === -1;
+  if (wantTools) { body.tools = AI_TOOL_SCHEMAS; body.tool_choice = 'auto'; }
+  const useLocalProxy = isLocalServerMode();
+  let res = useLocalProxy ? await rawPostLLM(url, body, key, signal, true) : null;
+  if (!res) res = await rawPostLLM(url, body, key, signal, false);
+  // 部分免费小模型不支持原生 tools 参数：报错含 tool/function 时自动去掉 tools 重试，并用 JSON 动作块兜底
+  if (!res.ok && wantTools && (res.status === 400 || res.status === 422)) {
+    const em = (res.j && res.j.error && res.j.error.message) || (res.j && res.j.message) || res.txt || '';
+    if (/tool|function/i.test(em)) {
+      if (window.__NO_TOOLS_MODELS__.indexOf(modelName) === -1) window.__NO_TOOLS_MODELS__.push(modelName);
+      delete body.tools; delete body.tool_choice;
+      res = useLocalProxy ? await rawPostLLM(url, body, key, signal, true) : null;
+      if (!res) res = await rawPostLLM(url, body, key, signal, false);
+    }
+  }
   if (!res.ok) {
-    let msg = (j && j.error && j.error.message) || (j && j.message) || txt.slice(0, 200) || ('HTTP ' + res.status);
+    let msg = (res.j && res.j.error && res.j.error.message) || (res.j && res.j.message) || (res.txt || '').slice(0, 220) || ('HTTP ' + res.status);
     throw new Error(`HTTP ${res.status}：${msg}`);
   }
-  if (!j || !j.choices || !j.choices.length) throw new Error('模型返回格式异常：' + txt.slice(0, 200));
+  const j = res.j;
+  if (!j || !j.choices || !j.choices.length) throw new Error('模型返回格式异常：' + (res.txt || '').slice(0, 200));
   return j;
+}
+
+const AI_WRITE_KINDS = ['set_book_outline','upsert_volume','batch_set_chapter_outlines','create_chapter','write_chapter_content','rename_chapter','set_chapter_status','upsert_character','upsert_world_item','add_note'];
+function parseFallbackToolCalls(text) {
+  const out = [], blocks = [];
+  if (!text) return { calls: out, matchedBlocks: blocks };
+  const candidates = [];
+  const re = /```(?:json)?\s*([\s\S]*?)```/g;
+  let m; while ((m = re.exec(text))) candidates.push({ full: m[0], inner: m[1] });
+  const t = text.trim();
+  if (!candidates.length && (t[0] === '{' || t[0] === '[')) candidates.push({ full: t, inner: t });
+  for (const c of candidates) {
+    let p = null;
+    try { p = JSON.parse(c.inner.trim()); } catch (e) { continue; }
+    let list = [];
+    if (Array.isArray(p)) list = p;
+    else if (p && Array.isArray(p.tool_calls)) list = p.tool_calls;
+    else if (p && Array.isArray(p.actions)) list = p.actions;
+    else if (p && (p.name || p.tool || (p.function && p.function.name))) list = [p];
+    const normalized = [];
+    for (let it of list) {
+      if (!it || typeof it !== 'object') continue;
+      if (it.function && it.function.name) it = { name: it.function.name, arguments: it.function.arguments };
+      const name = it.name || it.tool;
+      if (!name) continue;
+      let args = it.arguments !== undefined ? it.arguments : (it.parameters !== undefined ? it.parameters : (it.args || {}));
+      if (typeof args === 'string') { try { args = JSON.parse(args); } catch (e) { args = {}; } }
+      if (!args || typeof args !== 'object') args = {};
+      normalized.push({ name: String(name), arguments: args });
+    }
+    if (normalized.length) { out.push(...normalized); blocks.push(c.full); }
+  }
+  return { calls: out, matchedBlocks: blocks };
+}
+function looksLikeWriteRequest(text) {
+  return /(整理|写入|写到|填.*细纲|新增|新建|加一?章|加第|写第|写一?章|生成.*章|建.*人物|添加.*章|润色|改写|扩写|续写|插入正文|修改大纲|补充大纲|替换正文)/.test(String(text || ''));
+}
+function compactToolArgsHint() {
+  const names = AI_WRITE_KINDS.concat(['get_book_overview','get_full_outline','get_chapter_detail','get_characters_list','get_world_list','get_local_proofread']);
+  return AI_TOOL_SCHEMAS.filter(s => s.function && names.indexOf(s.function.name) !== -1).map(s => s.function.name + ' 参数=' + JSON.stringify(s.function.parameters)).join('\n');
 }
 
 function buildContextBlockForAI() {
@@ -1862,7 +1931,7 @@ async function sendAiMessage(rawText, presetMode) {
 
   const key = await resolveAiKey();
   if (!key) {
-    const m = { id: uid(), convId: conv.id, role: 'assistant', content: '还没有配置模型 API Key。点击下方的「接口设置」填入 DeepSeek、火山方舟（豆包模型）或通义千问的 API Key 后即可直接让我操作你的工作台。\n\n💡 在你配置 Key 之前，本地的「免费解析导入大纲/细纲」功能不需要任何 Key，也不花一分钱，可以直接拆章节写进细纲！', needKey: true, createdAt: now(), updatedAt: now() };
+    const m = { id: uid(), convId: conv.id, role: 'assistant', content: '还没有配置模型 API Key。\n\n💡 **想完全免费用 AI**：点下方「接口设置」→ 选「魔搭免费」或「硅基流动免费」预设，按里面的 3 步提示领一个免费 Key 粘贴保存即可（电脑手机都能用，不耗任何平台积分）。\n\n💡 不填任何 Key 也能用「免费本地拆章进细纲」，0 消耗直接拆章写入。', needKey: true, createdAt: now(), updatedAt: now() };
     db.aiMessages.push(m); persistNow('ai_msg'); ui.aiBusy = false; ui.aiStatusText = '';
     renderAiPanelBodyOnly();
     return;
@@ -1880,30 +1949,41 @@ async function sendAiMessage(rawText, presetMode) {
     for (const hm of history) apiMsgs.push(hm);
     apiMsgs.push({ role: 'user', content: text });
 
-    let finalText = '';
+    let finalText = '', didForceRetry = false, noToolsHintAdded = false;
     for (let round = 0; round < 8; round++) {
       ui.aiStatusText = `模型思考与调用工具中（第 ${round + 1} 轮）…`;
       renderAiStatusOnly();
+      const modelName = db.settings.aiModel || 'deepseek-chat';
+      const nativeToolsOn = window.__NO_TOOLS_MODELS__.indexOf(modelName) === -1;
+      if (!nativeToolsOn && !noToolsHintAdded) {
+        noToolsHintAdded = true;
+        apiMsgs.push({ role: 'user', content: '【系统补充：当前模型走 JSON 动作模式，不能原生调用工具】当你需要读取或修改工作台时，请不要在正文里复述原文，而是在回复里输出一个 ```json 代码块，格式为 {"name":"工具名","arguments":{参数JSON}}（一次可放多个不同工具名，或输出数组）。工具参数说明：\n' + compactToolArgsHint() });
+      }
       const resp = await callLLMOnce(apiMsgs, true, controller.signal);
       const usage = resp.usage || {};
       totIn += usage.prompt_tokens || 0; totOut += usage.completion_tokens || 0;
       const msg = resp.choices[0].message;
       const tcs = msg.tool_calls || [];
       if (tcs.length) {
+        if (msg.content) finalText = msg.content;
         apiMsgs.push({ role: 'assistant', content: msg.content || '', tool_calls: tcs });
+        let newWriteAdded = 0, hadReadTool = false, invalidArg = false;
         for (const tc of tcs) {
           const fnName = tc.function && tc.function.name || '';
           let args = {}; let argErr = null;
           try { args = JSON.parse((tc.function && tc.function.arguments) || '{}'); } catch (e) { argErr = e.message; }
           let resultObj;
-          if (argErr) resultObj = { error: '工具参数 JSON 解析失败：' + argErr + '，请重新生成正确的参数' };
+          if (argErr) { invalidArg = true; resultObj = { error: '工具参数 JSON 解析失败：' + argErr + '，请重新生成正确的参数' }; }
           else {
-            const writeKinds = ['set_book_outline','upsert_volume','batch_set_chapter_outlines','create_chapter','write_chapter_content','rename_chapter','set_chapter_status','upsert_character','upsert_world_item','add_note'];
-            if (writeKinds.includes(fnName)) {
+            if (AI_WRITE_KINDS.includes(fnName)) {
               const acts = buildWriteActionsFromTool(fnName, args);
-              for (const a of acts) turnActions.push(a);
+              for (const a of acts) {
+                const dup = turnActions.some(x => x.kind === a.kind && JSON.stringify(x.payload) === JSON.stringify(a.payload));
+                if (!dup) { turnActions.push(a); newWriteAdded++; }
+              }
               resultObj = { status: 'queued_for_user_confirmation', queuedCount: acts.length, note: '操作已进入待确认列表，尚未写入数据库。请在回复中告诉用户点击确认执行后生效，切勿声称已写入完成。' };
             } else {
+              hadReadTool = true;
               try { resultObj = runReadTool(fnName, args); } catch (e) { resultObj = { error: e.message }; }
             }
           }
@@ -1911,27 +1991,61 @@ async function sendAiMessage(rawText, presetMode) {
           ui.aiStatusText = `已调用 ${fnName}…`;
           renderAiStatusOnly();
         }
+        // 全部只是重复排队同一个写操作且没有新读取：直接收尾，避免空转多轮
+        if (!hadReadTool && !invalidArg && newWriteAdded === 0) break;
         continue;
       }
       finalText = msg.content || '';
-      // 有些模型不支持原生 tools，退而求其次在文本里输出 JSON actions 的情况做兜底
-      if (!finalText.includes('"tool_calls"') && !turnActions.length) {
-        const jsonMatch = finalText.match(/```json\s*([\s\S]*?)```/);
-        if (jsonMatch && jsonMatch[1].includes('"name"')) {
-          try {
-            const parsed = JSON.parse(jsonMatch[1]);
-            const callList = Array.isArray(parsed) ? parsed : [parsed];
-            const writeKinds = ['set_book_outline','upsert_volume','batch_set_chapter_outlines','create_chapter','write_chapter_content','rename_chapter','set_chapter_status','upsert_character','upsert_world_item','add_note'];
-            let handledAny = false;
-            for (const c of callList) { if (c && c.name && writeKinds.includes(c.name)) { turnActions.push(...buildWriteActionsFromTool(c.name, c.arguments || {})); handledAny = true; } }
-            if (handledAny) finalText = finalText.replace(jsonMatch[0], '').trim() || '已为你整理出以下修改预览：';
-          } catch (e) {}
+      // 免费模型常在文本里输出 JSON 工具调用：支持 ```json 代码块、数组、tool_calls/actions 包装、字符串参数
+      const fb = parseFallbackToolCalls(finalText);
+      if (fb.calls.length) {
+        const readResults = [];
+        let matchedWriteOrRead = false;
+        for (const c of fb.calls) {
+          if (AI_WRITE_KINDS.includes(c.name)) {
+            try {
+              const acts = buildWriteActionsFromTool(c.name, c.arguments);
+              for (const a of acts) {
+                const dup = turnActions.some(x => x.kind === a.kind && JSON.stringify(x.payload) === JSON.stringify(a.payload));
+                if (!dup) turnActions.push(a);
+              }
+              readResults.push({ tool: c.name, status: 'queued_for_user_confirmation' });
+              matchedWriteOrRead = true;
+            } catch (e) { readResults.push({ tool: c.name, error: e.message }); matchedWriteOrRead = true; }
+          } else {
+            try { readResults.push({ tool: c.name, result: runReadTool(c.name, c.arguments) }); matchedWriteOrRead = true; }
+            catch (e) { readResults.push({ tool: c.name, error: e.message }); matchedWriteOrRead = true; }
+          }
         }
+        if (matchedWriteOrRead) {
+          for (const b of fb.matchedBlocks) finalText = finalText.split(b).join('');
+          finalText = finalText.replace(/\n{3,}/g, '\n\n').trim();
+          // 若只调了读取工具且还没整理出写入预览，把读到的数据回喂给模型继续整理
+          const onlyReads = fb.calls.every(c => !AI_WRITE_KINDS.includes(c.name)) && turnActions.length === 0 && round < 6;
+          if (onlyReads) {
+            apiMsgs.push({ role: 'assistant', content: finalText || '已读取资料，继续处理。' });
+            apiMsgs.push({ role: 'user', content: '【工具读取结果】' + JSON.stringify(readResults).slice(0, 12000) + '\n请继续：若是用户要求整理/写入，请直接输出写入工具的 JSON 动作块；完成后用简短中文说明整理好了哪些预览（勿复述原文）。' });
+            continue;
+          }
+          if (!finalText) finalText = '我已经为你整理好了以下修改预览，请在下方勾选确认后点击「确认执行选中项」生效（执行前会自动备份）。';
+        }
+      }
+      // 免费模型常见的“只把原文复述一遍 / 口头答应却没调工具”：自动纠正重试 1 次
+      if (!turnActions.length && !didForceRetry && looksLikeWriteRequest(text)) {
+        didForceRetry = true;
+        apiMsgs.push({ role: 'assistant', content: (finalText || '好的').slice(0, 3000) });
+        apiMsgs.push({ role: 'user', content: '【系统纠正】你刚才没有执行任何工具调用，只回复了文字。用户明确要求修改工作台模块，禁止把原文复述一遍、禁止口头声称已写入。请立刻调用对应写入工具；若你不支持原生工具，请只输出一个 ```json 代码块：{"name":"工具名","arguments":{...}}，不要在代码块外重复用户原文。' });
+        ui.aiStatusText = '模型未执行写入操作，正在自动提醒它调用工具…';
+        renderAiStatusOnly();
+        continue;
       }
       break;
     }
     recordAiUsage(totIn, totOut);
     if (!finalText.trim()) finalText = turnActions.length ? `我已根据你的要求整理好 ${turnActions.length} 项操作，请在下方预览确认后点击执行（执行前会自动备份，可反悔）。` : '模型这次没有返回具体内容，请换个说法再试一次。';
+    if (!turnActions.length && looksLikeWriteRequest(text)) {
+      finalText += '\n\n---\n提示：当前模型这轮只回了文字没执行写入。你可以：①直接换下方「免费本地拆章进细纲」按钮（0 消耗、保证按章写入）；②在「接口设置」换「魔搭免费 Qwen3.8-27B」或 DeepSeek（工具调用更稳）。';
+    }
     const aiMsg = { id: uid(), convId: conv.id, role: 'assistant', content: finalText, actions: turnActions, actionStatus: turnActions.length ? 'pending' : 'none', usage: { in: totIn, out: totOut }, createdAt: now(), updatedAt: now() };
     db.aiMessages.push(aiMsg);
     conv.updatedAt = now(); touchMeta();
@@ -1943,8 +2057,9 @@ async function sendAiMessage(rawText, presetMode) {
     else {
       if (e.message === 'NO_KEY') msg = '未找到 API Key，请先到「接口设置」填写 API Key。';
       else if (msg.includes('401') || msg.includes('Incorrect API key')) msg = `接口鉴权失败（401）：${msg}\n请检查「接口设置」里的 API Key 是否正确、是否复制了多余空格。`;
-      else if (msg.includes('402') || msg.includes('insufficient') || msg.includes('余额')) msg = `模型账户余额不足（${msg}）。\n这只影响 AI 功能，本地写作、字数统计、免费拆章解析和本地错别字校对照样能用。`;
-      else if (msg.includes('Failed to fetch') || msg.includes('NetworkError')) msg = `网络请求失败：${msg}\n可能原因：1) 当前网络无法访问该模型地址；2) 填的 Base URL 不对（一般填到 /v1 即可）。`;
+      else if (msg.includes('402') || msg.includes('insufficient') || msg.includes('余额')) msg = `模型账户余额不足（${msg}）。\n这只影响 AI 功能，本地写作、字数统计、免费拆章解析和本地错别字校对照样能用。\n也可以去「接口设置」切换到免费模型（魔搭免费 / 硅基流动免费）。`;
+      else if (msg.includes('429') || msg.toLowerCase().includes('rate limit')) msg = `免费接口触发限流（429）：${msg}\n免费模型有每分钟调用次数/Token 上限，稍等 30–60 秒再发一次即可；也可在「接口设置」换另一个免费平台（魔搭 ↔ 硅基流动互备）。`;
+      else if (msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('Load failed')) msg = `网络请求失败（跨域或网络不通）：${msg}\n若是智谱接口：它不允许手机浏览器直接跨域调用，电脑端请确认本地服务已更新（本地会自动走本机中转），iPhone 手机端请在「接口设置」选「魔搭免费」或「硅基流动免费」（这两个电脑手机都已实测跨域直通）。`;
     }
     db.aiMessages.push({ id: uid(), convId: conv.id, role: 'assistant', content: msg + (turnActions.length ? `\n\n（在报错前模型已生成了 ${turnActions.length} 项预览，你可以选择执行或取消）` : ''), actions: turnActions, actionStatus: turnActions.length ? 'pending' : 'none', createdAt: now(), updatedAt: now() });
     touchMeta(); persistNow('ai_err');
@@ -2680,7 +2795,7 @@ function renderAiMessagesList() {
       ③「往后新增一章并写细纲」「给第三章补细纲」<br>
       ④「把刚发的人物设定整理成人物卡」<br>
       <span class="muted">所有写操作我都会先列出<b>预览清单</b>，你点确认后才会改数据库（并自动备份到时光机）。</span><br>
-      <span class="muted">没配置模型 Key？点右上角「接口设置」填 DeepSeek / 豆包模型 Key 即可。贴好格式的「第X章」原文也可以直接点用户消息下的绿色按钮免费拆章（0积分）。</span>
+      <span class="muted">没配置模型 Key？点右上角「接口设置」选「魔搭免费」或「硅基流动免费」按指引领免费 Key。贴好格式的「第X章」原文也可以直接点用户消息下的绿色按钮免费拆章（0消耗）。</span>
     </div>`;
   }
   const priceIn = Number(db.settings.aiPriceIn || 0), priceOut = Number(db.settings.aiPriceOut || 0);
@@ -2702,7 +2817,7 @@ function renderAiMessagesList() {
       }
     }
     inner += `<div class="msg-actions">
-      ${m.usage ? `<span class="muted" style="font-size:10px">tokens: 入${numFmt(m.usage.in)} / 出${numFmt(m.usage.out)}（约 ¥${((m.usage.in * priceIn + m.usage.out * priceOut) / 1000000).toFixed(4)}）</span>` : ''}
+      ${m.usage ? `<span class="muted" style="font-size:10px">tokens: 入${numFmt(m.usage.in)} / 出${numFmt(m.usage.out)}（${(priceIn===0&&priceOut===0) ? '免费模型 ¥0' : '约 ¥' + ((m.usage.in * priceIn + m.usage.out * priceOut) / 1000000).toFixed(4)}）</span>` : ''}
       ${isUser ? '' : `<button data-ainsert="${m.id}" title="把这条回复的正文插入到当前打开章节末尾">插入到当前章节</button>`}
       <button data-acopy="${m.id}">复制</button>
       ${m.needKey ? `<button data-gosettings="1" class="tool-btn primary" style="color:#fff">去填 API Key</button>` : ''}
@@ -3950,30 +4065,57 @@ function openAiSettingsModal() {
 function aiSettingsFormHtml() {
   const s = db.settings;
   const presets = [
-    ['deepseek','DeepSeek（便宜好用·推荐）','https://api.deepseek.com/v1','deepseek-chat',2,8],
+    ['msfree','免费·魔搭 Qwen3.8-27B（首推）','https://api-inference.modelscope.cn/v1','Qwen/Qwen3.8-27B',0,0],
+    ['msds','免费·魔搭 DeepSeek-V4.1-Flash','https://api-inference.modelscope.cn/v1','deepseek-ai/DeepSeek-V4.1-Flash',0,0],
+    ['sffree','免费·硅基流动 Qwen3-8B（长期0元）','https://api.siliconflow.cn/v1','Qwen/Qwen3-8B',0,0],
+    ['zhipufree','免费·智谱 GLM-4.7-Flash（仅电脑）','https://open.bigmodel.cn/api/paas/v4','glm-4.7-flash',0,0],
+    ['deepseek','DeepSeek（极便宜·最稳）','https://api.deepseek.com/v1','deepseek-chat',2,8],
     ['ark','火山方舟（豆包模型）','https://ark.cn-beijing.volces.com/api/v3','doubao-seed-1-6-250615',0.8,8],
     ['qwen','阿里通义千问','https://dashscope.aliyuncs.com/compatible-mode/v1','qwen-plus',0.8,2],
     ['kimi','月之暗面 Kimi','https://api.moonshot.cn/v1','moonshot-v1-8k',12,12]
   ];
   const hasKey = !!(getLocalRawAiKey() || s.aiKeyEnc);
-  return `<div class="row mb12" style="gap:6px">${presets.map(p => `<button class="tool-btn" data-ai-pre="${p[0]}" style="font-size:12px">${p[1]}</button>`).join('')}</div>
+  return `<div class="muted mb8" style="font-size:12px">点下面按钮一键填入接口地址和模型名（免费款单价已设为 0），然后去对应官网领 Key 粘贴进来：</div>
+    <div class="row mb8" style="gap:6px">${presets.map(p => `<button class="tool-btn" data-ai-pre="${p[0]}" style="font-size:12px">${p[1]}</button>`).join('')}</div>
+    <div id="ai-free-guide" class="mb12" style="background:var(--panel-bg);border:1px solid var(--border);border-radius:10px;padding:10px 12px;font-size:12px;line-height:1.75">${freePresetGuideHtml(s.aiBaseUrl || '')}</div>
     <div class="grid-cards" style="grid-template-columns:2fr 1fr;gap:10px">
       <div class="field"><label>接口 Base URL（OpenAI 兼容格式，填到 /v1 即可）</label><input class="input" id="ai-f-base" value="${esc(s.aiBaseUrl || '')}"></div>
       <div class="field"><label>模型名称 Model</label><input class="input" id="ai-f-model" value="${esc(s.aiModel || '')}"></div>
     </div>
-    <div class="field"><label>API Key ${hasKey ? '<span class="badge green">已保存过 Key，重新粘贴可更换；留空不修改</span>' : '<span class="badge red">尚未填写</span>'}</label><input class="input" type="password" id="ai-f-key" placeholder="${hasKey ? '留空则沿用已保存的 Key' : '粘贴 sk-... 或火山方舟 API Key'}"></div>
+    <div class="field"><label>API Key ${hasKey ? '<span class="badge green">已保存过 Key，重新粘贴可更换；留空不修改</span>' : '<span class="badge red">尚未填写</span>'}</label><input class="input" type="password" id="ai-f-key" placeholder="${hasKey ? '留空则沿用已保存的 Key' : '粘贴免费平台领到的 Key（sk-... 等）'}"></div>
     <div class="row">
       <div class="field" style="flex:1"><label>Temperature（创意度 0.1–1.5）</label><input class="input" id="ai-f-temp" type="number" step="0.1" value="${s.aiTemperature ?? 0.7}"></div>
       <div class="field" style="flex:1"><label>单次最大输出 tokens</label><input class="input" id="ai-f-max" type="number" step="512" value="${s.aiMaxTokens || 4096}"></div>
     </div>
     <div class="row">
-      <div class="field" style="flex:1"><label>输入单价（元/百万 tokens）</label><input class="input" id="ai-f-pin" type="number" step="0.1" value="${s.aiPriceIn ?? 2}"></div>
-      <div class="field" style="flex:1"><label>输出单价（元/百万 tokens）</label><input class="input" id="ai-f-pout" type="number" step="0.1" value="${s.aiPriceOut ?? 8}"></div>
+      <div class="field" style="flex:1"><label>输入单价（元/百万 tokens，免费填 0）</label><input class="input" id="ai-f-pin" type="number" step="0.1" value="${s.aiPriceIn ?? 2}"></div>
+      <div class="field" style="flex:1"><label>输出单价（元/百万 tokens，免费填 0）</label><input class="input" id="ai-f-pout" type="number" step="0.1" value="${s.aiPriceOut ?? 8}"></div>
     </div>
-    <div id="ai-test-result" style="margin-top:8px;padding:10px;border-radius:8px;background:var(--panel-bg);font-size:12px;line-height:1.7">费用透明说明：AI 使用的是你在模型官网（如 platform.deepseek.com 或 console.volcengine.com）充值或领赠的额度，按 token 明码标价，不扣任何「豆包/妙搭积分」，也不会因为平台规则变更被停用。写作、字数统计、本地校对、免费拆章导入完全不需要 Key。</div>`;
+    <div id="ai-test-result" style="margin-top:8px;padding:10px;border-radius:8px;background:var(--panel-bg);font-size:12px;line-height:1.7">说明：AI 直连你自己选的模型官网，<b>不消耗任何豆包/妙搭平台积分</b>，也不会被平台规则停用。Key 在这台电脑保存后会用口令加密随书库同步，手机输入同一口令解锁后可直接用同一个 Key（手机浏览器仅直连跨域开放的接口，如魔搭、硅基流动、DeepSeek）。</div>`;
+}
+function freePresetGuideHtml(base) {
+  const b = String(base || '');
+  if (b.includes('api-inference.modelscope.cn')) return `<b>【魔搭 ModelScope 免费接口】电脑 + iPhone 都能直接用（已实测网页跨域直通）</b><br>
+    ① 打开 <a href="https://www.modelscope.cn" target="_blank" rel="noopener">魔搭社区官网 modelscope.cn</a>，手机号注册/登录，在个人设置里<b>验证邮箱</b>并<b>绑定已实名的阿里云账号</b>。<br>
+    ② 进入「我的 → 访问令牌」（或直接打开 <a href="https://www.modelscope.cn/my/myaccesstoken" target="_blank" rel="noopener">访问令牌页面</a>）创建令牌，权限选<b>「全部权限」</b>（只读会调用失败），复制令牌粘贴到下方 API Key。<br>
+    ③ 免费额度：每天登录领 <b>200 魔粒</b>、绑阿里云再 +50，共约 250 魔粒/天（当天领的 24 小时内有效，当天打开一次官网就会自动发）；主流模型约 1 魔粒/次、轻量约 0.5/次——<b>按调用次数扣，不按 token 扣钱</b>，写长文很划算。<br>
+    ④ 当前免费模型库里还有 <code>deepseek-ai/DeepSeek-V4.1-Flash</code>、<code>ZhipuAI/GLM-4.7-Flash</code> 等（可换填到模型名试）。`;
+  if (b.includes('api.siliconflow.cn')) return `<b>【硅基流动 SiliconFlow 长期 ¥0 免费模型】电脑 + iPhone 都能直接用（已实测网页跨域直通）</b><br>
+    ① 打开 <a href="https://cloud.siliconflow.cn" target="_blank" rel="noopener">硅基流动官网 cloud.siliconflow.cn</a> 手机号注册，并完成<b>实名认证</b>（支付宝刷脸即可）。<br>
+    ② 左侧菜单「API 密钥」→「新建 API 密钥」→ 复制 <code>sk-</code> 开头的密钥粘贴到下方。<br>
+    ③ 免费说明：只有模型广场上<b>价格标 0 元</b>的模型完全免费（如 <code>Qwen/Qwen3-8B</code>，带 Pro/ 前缀的同名型号收费！），免费限速约每分钟 50K tokens，触发 429 等半分钟再发即可。8B 小模型能力弱于魔搭 27B，搞不定的整理可换魔搭。`;
+  if (b.includes('open.bigmodel.cn')) return `<b>【智谱 GLM-4.7-Flash】模型本身 0 元免费，但仅限电脑本地软件使用</b><br>
+    ① 打开 <a href="https://open.bigmodel.cn" target="_blank" rel="noopener">智谱开放平台 open.bigmodel.cn</a> 注册登录 → 控制台「API Keys」复制密钥。<br>
+    ② 电脑版通过我们刚加的「本机接口中转」转发，已绕过它禁止网页跨域的限制，<b>只能在双击桌面 exe 打开的电脑工作台里用</b>。<br>
+    ③ <b>iPhone 手机网页版无法直连智谱</b>（它服务器不返回跨域许可）——手机端请改选「魔搭免费」或「硅基流动免费」。智谱免费版高峰排队可能稍慢。`;
+  return `付费接口走你自己账号余额，按 token 收费，不耗平台积分。想完全免费，点上方前四个「免费·」开头的预设按钮即可查看免费领 Key 步骤。`;
 }
 function bindAiForm(body) {
   const presets = {
+    msfree: ['https://api-inference.modelscope.cn/v1','Qwen/Qwen3.8-27B',0,0],
+    msds: ['https://api-inference.modelscope.cn/v1','deepseek-ai/DeepSeek-V4.1-Flash',0,0],
+    sffree: ['https://api.siliconflow.cn/v1','Qwen/Qwen3-8B',0,0],
+    zhipufree: ['https://open.bigmodel.cn/api/paas/v4','glm-4.7-flash',0,0],
     deepseek: ['https://api.deepseek.com/v1','deepseek-chat',2,8],
     ark: ['https://ark.cn-beijing.volces.com/api/v3','doubao-seed-1-6-250615',0.8,8],
     qwen: ['https://dashscope.aliyuncs.com/compatible-mode/v1','qwen-plus',0.8,2],
@@ -3982,6 +4124,7 @@ function bindAiForm(body) {
   body.querySelectorAll('[data-ai-pre]').forEach(btn => btn.onclick = () => {
     const p = presets[btn.dataset.aiPre]; if (!p) return;
     body.querySelector('#ai-f-base').value = p[0]; body.querySelector('#ai-f-model').value = p[1]; body.querySelector('#ai-f-pin').value = p[2]; body.querySelector('#ai-f-pout').value = p[3];
+    const g = body.querySelector('#ai-free-guide'); if (g) g.innerHTML = freePresetGuideHtml(p[0]);
   });
 }
 async function saveAiForm(body) {
@@ -3998,15 +4141,18 @@ async function saveAiForm(body) {
 }
 async function testAiConnection(body) {
   const resBox = body.querySelector('#ai-test-result');
-  resBox.innerHTML = '正在测试连接（发送一条极短请求，约消耗几十 tokens）…';
+  resBox.innerHTML = '正在测试连接（含一次工具调用能力检查）…';
   const t0 = Date.now();
   try {
-    const r = await callLLMOnce([{ role: 'user', content: '请只回复四个字：连接成功' }], false, new AbortController().signal);
-    const content = (r.choices[0].message && r.choices[0].message.content) || '';
-    resBox.innerHTML = `<span style="color:var(--green);font-weight:700">✔ 连接成功（耗时 ${Date.now()-t0}ms）</span><br>模型回复：${esc(content)}<br>本次用量：${r.usage ? ('输入 ' + (r.usage.prompt_tokens||0) + ' / 输出 ' + (r.usage.completion_tokens||0) + ' tokens') : '未返回 usage'}`;
+    const r = await callLLMOnce([{ role: 'user', content: '请立即调用一次 get_book_overview 工具查看当前书库概况，不要直接输出普通聊天文字。' }], true, new AbortController().signal);
+    const msg = r.choices[0].message || {};
+    const content = msg.content || '';
+    const fb = parseFallbackToolCalls(content);
+    const toolOk = (msg.tool_calls && msg.tool_calls.length > 0) || fb.calls.length > 0;
+    resBox.innerHTML = `<span style="color:var(--green);font-weight:700">✔ 接口连接成功（耗时 ${Date.now()-t0}ms）</span><br>${toolOk ? '<span style="color:var(--green)">✔ 工具调用能力正常：这个模型能直接整理大纲、写细纲、新增章节</span>' : '<span style="color:#b67b1e">⚠ 模型能聊天，但这次没返回工具指令（免费小模型常见；软件已开启自动提醒重试与 JSON 兜底，若还是只复述文字，建议换魔搭 27B 或 DeepSeek）</span>'}<br>本次用量：${r.usage ? ('输入 ' + (r.usage.prompt_tokens||0) + ' / 输出 ' + (r.usage.completion_tokens||0) + ' tokens') : '未返回 usage'}`;
     return true;
   } catch (e) {
-    resBox.innerHTML = `<span style="color:var(--danger);font-weight:700">✘ 连接未成功：</span>${esc(e.message || e)}<br><span class="muted">请检查：1) API Key 是否复制完整、账号是否有余额；2) Base URL 是否选对（DeepSeek 是 https://api.deepseek.com/v1）；3) 火山方舟的模型名必须填控制台里开通的接入点 ID 或模型 ID。</span>`;
+    resBox.innerHTML = `<span style="color:var(--danger);font-weight:700">✘ 连接未成功：</span>${esc(e.message || e)}<br><span class="muted">请检查：1) API Key 是否复制完整无空格；2) 免费平台是否已完成实名认证/绑阿里云并领取当日免费额度；3) Base URL 与模型名是否对应。</span>`;
     return false;
   }
 }
@@ -4031,7 +4177,7 @@ function renderSettingsPage(area) {
     </div>
   </div>`;
   bindAiForm(area);
-  area.querySelector('#set-test').onclick = () => testAiConnection(area);
+  area.querySelector('#set-test').onclick = async () => { await saveAiForm(area); await testAiConnection(area); };
   area.querySelector('#set-save').onclick = async () => { await saveAiForm(area); renderRightbar(); toast('AI 接口已保存', 'ok'); };
   area.querySelector('#set-clearkey').onclick = () => { try { localStorage.removeItem('jh_ai_key_plain'); } catch (e) {} db.settings.aiKeyEnc = ''; touchMeta(); persistNow('clr_key'); renderAll(); toast('本机已保存的 API Key 已清除', 'ok'); };
   area.querySelector('#ap-save').onclick = () => {
