@@ -402,7 +402,7 @@ let db = null;
 const DEFAULT_THEME_SETTINGS = {
   theme: 'paper', fontFamily: 'serif', fontSize: 18, lineHeight: 1.95, pageWidth: 840, paraGap: false, firstIndent: true,
   dailyGoal: 4000, feePerK: 30,
-  aiBaseUrl: 'https://api.deepseek.com/v1', aiKeyEnc: '', aiModel: 'deepseek-chat', aiTemperature: 0.7, aiMaxTokens: 4096, aiPriceIn: 2, aiPriceOut: 8,
+  aiBaseUrl: 'https://api.deepseek.com/v1', aiKeyEnc: '', aiModel: 'deepseek-chat', aiTemperature: 0.7, aiMaxTokens: 16384, aiPriceIn: 2, aiPriceOut: 8,
   proofSensitiveMode: 'mark'
 };
 
@@ -2482,6 +2482,11 @@ const AI_SYSTEM_PROMPT = `你是「俊晗小说工作台」里的内置写作与
    - 读取/查询/界面跳转类工具（如 list_all_books、switch_book、open_chapter、open_workbench_view、read_chapters_batch、search_in_book、get_manuscript_health 等）：系统会立即执行，你拿到结果后直接回答用户。
    - 写入/修改类工具：调用后系统会把它们放入「待确认清单」让用户勾选确认。所以在你的最终文字里要说“我已经为你整理好了 X 项操作预览，请点下方「确认执行选中项」生效（已自动备份）”，绝对不能说“我已经替你改完了”。如果你只想给建议不想改稿，也可以直接在文字里给方案。
 
+【思考效率铁律（防止长时间只思考不输出）】
+- 内部思考（reasoning）保持简短聚焦：不要反复重述用户原话、罗列大量备选方案或反复自我推翻；想清楚参数就立即发起工具调用或给出正式回答。
+- 需要操作工具的任务，优先直接发出工具调用，严禁连续多轮只输出长篇内心推演而不调用工具、不给结论。单次思考若接近 400 字仍未定论，立即基于当前最合理判断行动（需要确认的写入操作由系统预览确认兜底）。
+- 正式回复和工具调用的重要性高于反复推敲；不要在思考阶段追求穷尽所有细节后再动笔，先落地可执行版本再按反馈修正。
+
 【跨书与开书规则（很重要，别写错书！）】
 3. 大多数读写工具都支持可选参数 bookTitle 指定目标书。不传时作用于“当前打开的书”（或本轮刚 create_book 排队的这本新书）。如果不确定用户指的是哪本书，先调 list_all_books 或 get_book_overview 核实，禁止瞎猜书名。
 4. 新建书必须调 create_book。新建书后同一轮里紧接着写大纲、分卷、人物、细纲时，【直接接着调这些写入工具、不用传 bookTitle】——系统会自动把这些写入归到刚建的新书，不会写进旧书！如果你想写回旧书，才显式传旧书的 bookTitle。
@@ -2988,12 +2993,12 @@ async function callLLMOnce(messages, useTools, signal, onDelta) {
   const url = /\/chat\/completions$/.test(base) ? base : base + '/chat/completions';
   const modelName = db.settings.aiModel || 'deepseek-chat';
   const wantStream = typeof onDelta === 'function';
-  const body = { model: modelName, messages, temperature: db.settings.aiTemperature ?? 0.7, max_tokens: Math.min(Number(db.settings.aiMaxTokens) || 4096, 32768), stream: wantStream };
+  const body = { model: modelName, messages, temperature: db.settings.aiTemperature ?? 0.7, max_tokens: Math.min(Math.max(Number(db.settings.aiMaxTokens) || 0, 16384), 32768), stream: wantStream };
   if (wantStream) body.stream_options = { include_usage: true };
   const wantTools = useTools && window.__NO_TOOLS_MODELS__.indexOf(modelName) === -1;
   if (wantTools) { body.tools = AI_TOOL_SCHEMAS; body.tool_choice = 'auto'; }
 
-  // 内层控制器：把「排队首字节超时 120s / 流内空闲超时 90s」与用户点「停止」区分开
+  // 内层控制器：把「排队首字节超时 120s / 流内空闲超时 120s」与用户点「停止」区分开
   const inner = new AbortController();
   let timeoutKind = '';
   const onOuterAbort = () => { timeoutKind = ''; inner.abort(); };
@@ -3002,7 +3007,7 @@ async function callLLMOnce(messages, useTools, signal, onDelta) {
   const armFirstByte = () => { clearTimeout(ttfbTimer); ttfbTimer = setTimeout(() => { timeoutKind = 'first'; inner.abort(); }, 120000); };
   const armIdle = () => {
     clearTimeout(ttfbTimer); if (idleTimer) clearTimeout(idleTimer);
-    idleTimer = setTimeout(() => { timeoutKind = 'idle'; inner.abort(); }, 90000);
+    idleTimer = setTimeout(() => { timeoutKind = 'idle'; inner.abort(); }, 120000);
   };
   armFirstByte();
   const wrappedOnDelta = onDelta ? (kind, deltaTxt, acc) => { armIdle(); onDelta(kind, deltaTxt, acc); } : undefined;
@@ -3027,8 +3032,8 @@ async function callLLMOnce(messages, useTools, signal, onDelta) {
       }
     }
     // 部分免费平台限制 max_tokens 上限（如最高 4096）：超限自动降档重试两次
-    for (let attempt = 0; attempt < 2 && !res.ok && (res.status === 400 || res.status === 422) && /max_tokens|max_completion_tokens/i.test(errTextOf(res)) && body.max_tokens > 2048; attempt++) {
-      body.max_tokens = body.max_tokens > 4096 ? 4096 : 2048;
+    for (let attempt = 0; attempt < 3 && !res.ok && (res.status === 400 || res.status === 422) && /max_tokens|max_completion_tokens/i.test(errTextOf(res)) && body.max_tokens > 2048; attempt++) {
+      body.max_tokens = body.max_tokens > 8192 ? 8192 : (body.max_tokens > 4096 ? 4096 : 2048);
       res = await sendCur();
     }
     if (!res.ok) {
@@ -3040,7 +3045,7 @@ async function callLLMOnce(messages, useTools, signal, onDelta) {
     return j;
   } catch (e) {
     if (timeoutKind && e && e.name === 'AbortError') {
-      throw new Error(timeoutKind === 'first' ? '模型排队等待开始回复超过 120 秒仍未开始输出（免费模型高峰拥堵），已自动断开。建议换 DeepSeek-V4.1-Flash 或硅基 Qwen3-8B 重试。' : '模型流式输出中途超过 90 秒没有新内容，已自动停止。下方已保留此前生成的部分思考与内容。');
+      throw new Error(timeoutKind === 'first' ? '模型排队等待开始回复超过 120 秒仍未开始输出（免费模型高峰拥堵），已自动断开。建议换 DeepSeek-V4.1-Flash 或硅基 Qwen3-8B 重试。' : '模型流式输出中途超过 120 秒没有新内容，已自动停止。下方已保留此前生成的部分思考与内容。');
     }
     throw e;
   } finally {
@@ -5521,7 +5526,7 @@ function aiSettingsFormHtml() {
     <div class="field"><label>API Key ${hasKey ? '<span class="badge green">已保存过 Key，重新粘贴可更换；留空不修改</span>' : '<span class="badge red">尚未填写</span>'}</label><input class="input" type="password" id="ai-f-key" placeholder="${hasKey ? '留空则沿用已保存的 Key' : '粘贴免费平台领到的 Key（sk-... 等）'}"></div>
     <div class="row">
       <div class="field" style="flex:1"><label>Temperature（创意度 0.1–1.5）</label><input class="input" id="ai-f-temp" type="number" step="0.1" value="${s.aiTemperature ?? 0.7}"></div>
-      <div class="field" style="flex:1"><label>单次最大输出 tokens</label><input class="input" id="ai-f-max" type="number" step="512" value="${s.aiMaxTokens || 4096}"></div>
+      <div class="field" style="flex:1"><label>单次最大输出 tokens</label><input class="input" id="ai-f-max" type="number" step="512" value="${Math.max(Number(s.aiMaxTokens)||0, 16384)}"></div>
     </div>
     <div class="row">
       <div class="field" style="flex:1"><label>输入单价（元/百万 tokens，免费填 0）</label><input class="input" id="ai-f-pin" type="number" step="0.1" value="${s.aiPriceIn ?? 2}"></div>
@@ -5568,7 +5573,7 @@ async function saveAiForm(body) {
   db.settings.aiModel = body.querySelector('#ai-f-model').value.trim();
   db.settings.aiTemperature = Number(body.querySelector('#ai-f-temp').value);
   if (isNaN(db.settings.aiTemperature)) db.settings.aiTemperature = 0.7;
-  db.settings.aiMaxTokens = Math.min(32768, Math.max(512, Number(body.querySelector('#ai-f-max').value) || 4096));
+  db.settings.aiMaxTokens = Math.min(32768, Math.max(16384, Number(body.querySelector('#ai-f-max').value) || 16384));
   db.settings.aiPriceIn = Number(body.querySelector('#ai-f-pin').value) || 0;
   db.settings.aiPriceOut = Number(body.querySelector('#ai-f-pout').value) || 0;
   const newKey = body.querySelector('#ai-f-key').value.trim();
