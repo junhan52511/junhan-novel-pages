@@ -1403,15 +1403,18 @@ function parseSyncPackString(str) {
   if (!obj.token || !obj.owner || !obj.repo) throw new Error('配置串格式不对，请复制完整配置串或整条一键链接');
   return obj;
 }
+let __lastAppliedHashPack = '';
 function applyHashPackIfAny() {
   try {
-    const hm = (location.hash || '').match(/[#&]pack=([^&#]+)/);
+    const hashStr = location.hash || '';
+    const hm = hashStr.match(/[#&]pack=([^&#]+)/);
     if (!hm) return false;
+    if (__lastAppliedHashPack === hashStr) return true; // 同一链接本次页面只处理一次；保留 #pack 便于添加到主屏幕后自动生效
+    __lastAppliedHashPack = hashStr;
     const pack = parseSyncPackString(decodeURIComponent(hm[1]));
     const c = getSyncCfg();
     saveSyncCfg(Object.assign({}, c, { token: pack.token, owner: pack.owner, repo: pack.repo, branch: pack.branch || 'main', pagesUrl: pack.pagesUrl || c.pagesUrl || '', autoSync: true, lastSha: '' }));
     if (window.__FRESH_DEMO_DB__) window.__USE_REMOTE_ON_FIRST_PULL__ = true;
-    history.replaceState(null, document.title, location.pathname + location.search);
     if (typeof locked !== 'undefined' && !locked && document.getElementById('work-area')) {
       toast('已识别书库配置，正在连接私有书库…', 'ok');
       importSyncPackText(b64EncodeUtf8(JSON.stringify(pack))).then(ok => { if (ok) toast('已连接并拉取电脑端书稿！', 'ok'); });
