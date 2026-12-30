@@ -1182,7 +1182,6 @@ async function ghFetch(pathname, opts, cfgOverride) {
     let body;
     if (opts && opts.json !== undefined) { headers['Content-Type'] = 'application/json; charset=utf-8'; body = JSON.stringify(opts.json); }
     const isGet = !opts || !opts.method || opts.method === 'GET';
-    if (isGet) headers['Cache-Control'] = 'no-cache';
     const url = 'https://api.github.com' + pathname + (isGet ? (pathname.indexOf('?') !== -1 ? '&' : '?') + '_jhcb=' + Date.now() + Math.floor(Math.random() * 1e4) : '');
     const res = await fetch(url, { method: (opts && opts.method) || 'GET', headers, body, signal: controller.signal, cache: isGet ? 'no-store' : 'default' });
     const txt = await res.text();
