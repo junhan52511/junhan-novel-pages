@@ -1235,30 +1235,40 @@ async function ghFetch(pathname, opts, cfgOverride) {
 async function getRepoDefaultBranch(owner, repo, cfg) {
   try { const r = await ghFetch(`/repos/${owner}/${repo}`, null, cfg); return r.default_branch || 'main'; } catch (e) { return 'main'; }
 }
-async function readRemoteDb(cfgOverride) {
-  const cfg = cfgOverride || getSyncCfg();
+async function getRemoteMeta(cfg) {
   const branch = cfg.branch || 'main';
   try {
-    const r = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/db.json?ref=${encodeURIComponent(branch)}`, null, cfg);
-    let b64 = r.content || '';
-    // 兼容书稿变大（>1MB）时 Contents 接口不内联返回 content 的情况：回退走 Git Blobs 接口按 sha 拉全文
-    if (!b64 && r.sha) {
-      const blob = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/git/blobs/${encodeURIComponent(r.sha)}`, null, cfg);
-      b64 = (blob && blob.content) || '';
-    }
-    const raw = b64DecodeUtf8(b64);
-    return { data: JSON.parse(raw), sha: r.sha, exists: true };
+    const r = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/db.json?ref=${encodeURIComponent(branch)}`, { timeout: 20000 }, cfg);
+    return { exists: true, sha: r.sha, inlineB64: r.content || '' };
   } catch (e) {
-    if (e.status === 404) return { data: null, sha: null, exists: false };
+    if (e.status === 404) return { exists: false, sha: null, inlineB64: '' };
     throw e;
   }
+}
+async function fetchRemoteByMeta(meta, cfg) {
+  if (meta.inlineB64) return { data: JSON.parse(b64DecodeUtf8(meta.inlineB64)), sha: meta.sha, exists: true };
+  const blob = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/git/blobs/${encodeURIComponent(meta.sha)}`, { timeout: 60000 }, cfg);
+  const b64 = (blob && blob.content) || '';
+  return { data: JSON.parse(b64DecodeUtf8(b64)), sha: meta.sha, exists: true };
+}
+async function readRemoteDb(cfgOverride) {
+  const cfg = cfgOverride || getSyncCfg();
+  const meta = await getRemoteMeta(cfg);
+  if (!meta.exists) return { data: null, sha: null, exists: false };
+  return fetchRemoteByMeta(meta, cfg);
 }
 async function writeRemoteDb(dataObj, sha, cfgOverride) {
   const cfg = cfgOverride || getSyncCfg();
   const body = { message: 'sync: 俊晗小说工作台自动同步书稿 ' + new Date().toISOString().slice(11, 19), content: b64EncodeUtf8(JSON.stringify(dataObj)), branch: cfg.branch || 'main' };
   if (sha) body.sha = sha;
-  const r = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/db.json`, { method: 'PUT', json: body, timeout: 120000 }, cfg);
+  const r = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/db.json`, { method: 'PUT', json: body, timeout: 60000 }, cfg);
   return r.content.sha;
+}
+function syncContentKey(obj) {
+  try {
+    const shallow = Object.assign({}, obj, { meta: Object.assign({}, (obj && obj.meta) || {}, { updatedAt: 0 }) });
+    return JSON.stringify(shallow);
+  } catch (e) { return String(Date.now()) + Math.random(); }
 }
 
 let syncFirstDirtyAt = 0, syncMaxWaitTimer = null, syncFocusTimer = null;
@@ -1291,80 +1301,130 @@ async function performCloudSync(reason, manual) {
   syncFirstDirtyAt = 0;
   clearTimeout(syncTimer); syncTimer = null;
   clearTimeout(syncMaxWaitTimer); syncMaxWaitTimer = null;
+  clearTimeout(syncRetryTimer); syncRetryTimer = null;
+  let syncSucceeded = false;
   let lastErr = null;
+
+  const applyLiveTo = (targetDb) => {
+    const curTa = document.getElementById('ch-content-inp');
+    if (curTa && curTa.dataset && curTa.dataset.chid) {
+      const c = (targetDb.chapters || []).find(x => x.id === curTa.dataset.chid && !x.deleted);
+      if (c && c.content !== curTa.value) { c.content = curTa.value; c.updatedAt = now(); return true; }
+    }
+    return false;
+  };
+  const finishUi = (msg) => {
+    setSyncStatusText(msg);
+    resetUiAfterRemoteReplace();
+    if (typeof refreshAfterExternalSync === 'function') { try { refreshAfterExternalSync(); } catch (e) {} }
+    if (typeof renderSyncBanner === 'function') { try { renderSyncBanner(); } catch (e) {} }
+  };
+
   try {
-    for (let netTry = 0; netTry < 4; netTry++) {
+    const cfg0 = getSyncCfg();
+    setSyncStatusText('正在同步书稿…');
+    if (typeof captureEditorToDB === 'function') captureEditorToDB();
+
+    let firstMeta = await getRemoteMeta(cfg0);
+
+    if (firstMeta.exists && !syncDirty && reason !== 'manual' && reason !== 'force' && firstMeta.sha === cfg0.lastSha) {
+      cfg0.lastSyncAt = now(); saveSyncCfg(cfg0);
+      setSyncStatusText('云端已是最新 ' + fmtClock(cfg0.lastSyncAt));
+      syncSucceeded = true;
+      return true;
+    }
+
+    for (let attempt = 0; attempt < 3; attempt++) {
       try {
         if (typeof captureEditorToDB === 'function') captureEditorToDB();
-        const cfg = getSyncCfg();
-        if (netTry === 0) setSyncStatusText('正在同步书稿…');
-        else setSyncStatusText('网络波动，正在第 ' + (netTry + 1) + ' 次自动重试…');
+        const cfgNow = getSyncCfg();
+        const m = attempt === 0 ? firstMeta : await getRemoteMeta(cfgNow);
+        let remoteData = null, remoteSha = m.sha, remoteExists = m.exists;
+        const useRemoteOnly = !!window.__USE_REMOTE_ON_FIRST_PULL__ && m.exists;
 
-        const remote = await readRemoteDb(cfg);
-        const useRemoteOnly = !!window.__USE_REMOTE_ON_FIRST_PULL__ && remote.exists;
-        const merged = remote.exists ? (useRemoteOnly ? normalizeDB(JSON.parse(JSON.stringify(remote.data))) : mergeDB(db, remote.data)) : normalizeDB(JSON.parse(JSON.stringify(db)));
+        const canSkipDownload = !useRemoteOnly && syncDirty && m.exists && m.sha === cfgNow.lastSha;
+        if (m.exists && !canSkipDownload) {
+          const full = await fetchRemoteByMeta(m, cfgNow);
+          remoteData = full.data; remoteSha = full.sha;
+        }
+
+        const baseDb = JSON.parse(JSON.stringify(db));
+        preserveLiveEditorInto(baseDb);
+        const merged = useRemoteOnly
+          ? normalizeDB(JSON.parse(JSON.stringify(remoteData)))
+          : (remoteExists && remoteData ? mergeDB(baseDb, remoteData) : normalizeDB(baseDb));
+
+        const contentDiffers = !remoteExists || syncContentKey(merged) !== syncContentKey(remoteData);
+        const needPush = !useRemoteOnly && (!remoteExists || contentDiffers);
+
         if (useRemoteOnly) {
           window.__USE_REMOTE_ON_FIRST_PULL__ = false;
           try { localStorage.setItem('jh_fresh_demo', '0'); } catch (e) {}
           window.__RESET_UI_AFTER_MERGE__ = true;
         }
-        // 只有远端与本地确有内容差异、或本地有未推送改动时才上传（不再因 meta 时间戳空推）
-        const needPush = !remote.exists || syncDirty || reason === 'force' || reason === 'manual' || JSON.stringify(merged) !== JSON.stringify(remote.data);
+
         if (needPush) {
-          merged.meta = merged.meta || {};
-          merged.meta.updatedAt = Math.max(merged.meta.updatedAt || 0, now());
-          const newSha = await writeRemoteDb(merged, remote.sha, cfg);
-          // 上传过程中若用户又敲了字，并回本地并标脏，finally 会紧接着补推一次
-          const keptLive = preserveLiveEditorInto(merged);
+          if (contentDiffers) { merged.meta = merged.meta || {}; merged.meta.updatedAt = Math.max(merged.meta.updatedAt || 0, now()); }
+          setSyncStatusText('正在上传书稿到云端…');
+          const newSha = await writeRemoteDb(merged, remoteSha, cfgNow);
+          const keepCopy = JSON.parse(JSON.stringify(merged));
+          const hadMore = preserveLiveEditorInto(keepCopy);
           db = merged;
+          if (hadMore) { applyLiveTo(db); }
+          syncDirty = !!hadMore;
+          cfgNow.lastSha = newSha; cfgNow.lastSyncAt = now(); saveSyncCfg(cfgNow);
           await flushIDBNow();
           scheduleDiskSave();
-          cfg.lastSha = newSha; cfg.lastSyncAt = now(); saveSyncCfg(cfg);
-          syncDirty = keptLive;
-          setSyncStatusText(keptLive ? ('已同步，刚输入的新字随后自动补传 ' + fmtClock(cfg.lastSyncAt)) : ('云端已同步 ' + fmtClock(cfg.lastSyncAt)));
+          setSyncStatusText(syncDirty ? ('已同步，刚输入的新字随后补传 ' + fmtClock(cfgNow.lastSyncAt)) : ('云端已同步 ' + fmtClock(cfgNow.lastSyncAt)));
           resetUiAfterRemoteReplace();
-          if (typeof refreshAfterExternalSync === 'function') refreshAfterExternalSync();
-          if (typeof renderSyncBanner === 'function') renderSyncBanner();
+          if (typeof refreshAfterExternalSync === 'function' && (useRemoteOnly || !syncDirty)) { try { refreshAfterExternalSync(); } catch (e) {} }
+          if (typeof renderSyncBanner === 'function') { try { renderSyncBanner(); } catch (e) {} }
+          syncSucceeded = true;
           return true;
         } else {
-          const keptLive = preserveLiveEditorInto(merged);
+          const keptLive = applyLiveTo(merged);
           db = merged;
           await flushIDBNow();
           scheduleDiskSave();
-          cfg.lastSyncAt = now(); saveSyncCfg(cfg);
+          cfgNow.lastSha = remoteSha || cfgNow.lastSha; cfgNow.lastSyncAt = now(); saveSyncCfg(cfgNow);
           syncDirty = keptLive;
-          setSyncStatusText(keptLive ? '已合并远端改动，正在补传新字…' : ('云端已是最新 ' + fmtClock(cfg.lastSyncAt)));
-          resetUiAfterRemoteReplace();
-          if (useRemoteOnly && typeof refreshAfterExternalSync === 'function') refreshAfterExternalSync();
-          else if (typeof refreshAfterExternalSync === 'function' && !keptLive) refreshAfterExternalSync();
-          if (typeof renderSyncBanner === 'function') renderSyncBanner();
+          finishUi(syncDirty ? '已合并云端改动，正在补传新字…' : ('云端已同步 ' + fmtClock(cfgNow.lastSyncAt)));
+          syncSucceeded = true;
           return true;
         }
-      } catch (err) {
-        lastErr = err;
-        // 401/403/404 属于配置或权限问题，重试无意义，直接跳出
-        if (err && (err.status === 401 || err.status === 403 || err.status === 404)) break;
-        if (netTry < 3) {
-          const waitMs = (err && (err.status === 409 || err.status === 422)) ? (900 + netTry * 1200) : (1500 * Math.pow(2, netTry));
-          await new Promise(r => setTimeout(r, waitMs));
+      } catch (innerErr) {
+        lastErr = innerErr;
+        if (innerErr && (innerErr.status === 401 || innerErr.status === 403 || innerErr.status === 404)) break;
+        if (innerErr && (innerErr.status === 409 || innerErr.status === 422)) {
+          await new Promise(r => setTimeout(r, 1200 * (attempt + 1)));
           continue;
         }
+        break;
       }
     }
-    // 自动重试耗尽，落入下方失败状态（短间隔 15 秒后再次自动重试，不再死等 2 分钟）
+
     let msg = (lastErr && lastErr.message) ? lastErr.message : String(lastErr || '网络异常');
     if (lastErr && lastErr.name === 'AbortError') msg = '网络超时';
     if (lastErr && lastErr.status === 401) msg = 'Token 无效或已过期，请到安全与同步检查';
     if (lastErr && lastErr.status === 404) msg = '找不到私有数据仓库，请重新点一键配置';
     const hardCfgErr = lastErr && (lastErr.status === 401 || lastErr.status === 404);
-    setSyncStatusText(hardCfgErr ? ('同步失败：' + msg) : ('网络波动未连上 GitHub，15 秒后自动再试（本地已保存）'));
-    if (manual) toast('云同步失败：' + msg, 'err');
+    setSyncStatusText(hardCfgErr ? ('同步失败：' + msg) : ('网络波动，15 秒后自动再试（本地已保存）'));
+    if (manual) { try { toast('云同步失败：' + msg, 'err'); } catch (e) {} }
+    clearTimeout(syncRetryTimer);
+    syncRetryTimer = setTimeout(() => performCloudSync('retry', false), hardCfgErr ? 120000 : 15000);
+    return false;
+  } catch (outerErr) {
+    let msg = (outerErr && outerErr.message) ? outerErr.message : String(outerErr || '网络异常');
+    if (outerErr && outerErr.name === 'AbortError') msg = '网络超时';
+    if (outerErr && outerErr.status === 401) msg = 'Token 无效或已过期，请到安全与同步检查';
+    const hardCfgErr = outerErr && (outerErr.status === 401 || outerErr.status === 404);
+    setSyncStatusText(hardCfgErr ? ('同步失败：' + msg) : ('网络波动，15 秒后自动再试（本地已保存）'));
     clearTimeout(syncRetryTimer);
     syncRetryTimer = setTimeout(() => performCloudSync('retry', false), hardCfgErr ? 120000 : 15000);
     return false;
   } finally {
     syncInFlight = false;
-    if (syncDirty && syncConfigured()) scheduleCloudSync('queued');
+    if (syncSucceeded && syncDirty && syncConfigured()) scheduleCloudSync('queued');
   }
 }
 
