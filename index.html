@@ -1546,11 +1546,37 @@ function applyHashPackIfAny() {
       toast('已识别书库配置，正在连接私有书库…', 'ok');
       importSyncPackText(b64EncodeUtf8(JSON.stringify(pack))).then(ok => { if (ok) toast('已连接并拉取电脑端书稿！', 'ok'); });
     } else {
-      setTimeout(() => { try { toast('已从链接识别私有书库配置，输入口令解锁后自动拉取书稿', 'ok'); } catch (e) {} }, 600);
+      setTimeout(() => { prefetchRemoteBeforeUnlock(); }, 200);
     }
     return true;
   } catch (e) { if (window.__JH_ERRORS__) window.__JH_ERRORS__.push('hashPack:' + e.message); return false; }
 }
+let __prefetchLockBusy = false;
+async function prefetchRemoteBeforeUnlock() {
+  if (__prefetchLockBusy || typeof locked === 'undefined' || !locked || !syncConfigured()) return;
+  __prefetchLockBusy = true;
+  try {
+    renderLockScreen('已识别私有书库配置，正在拉取电脑端口令与书稿…');
+    const remote = await readRemoteDb(getSyncCfg());
+    if (remote && remote.exists && typeof locked !== 'undefined' && locked) {
+      // 锁屏阶段若是全新示例库，先用云端真实书稿替换本地演示库，保证用真实口令解锁、不混入演示数据
+      const freshDemo = !!window.__FRESH_DEMO_DB__ || (localStorage.getItem('jh_fresh_demo') === '1');
+      if (freshDemo) {
+        db = normalizeDB(JSON.parse(JSON.stringify(remote.data)));
+        window.__FRESH_DEMO_DB__ = false;
+        window.__USE_REMOTE_ON_FIRST_PULL__ = false;
+        try { localStorage.setItem('jh_fresh_demo', '0'); } catch (e) {}
+        activeBook();
+        if (typeof applyTheme === 'function') applyTheme();
+        if (typeof flushIDBNow === 'function') await flushIDBNow();
+      }
+      renderLockScreen('');
+    }
+  } catch (e) {
+    if (typeof locked !== 'undefined' && locked) renderLockScreen('拉取云端书稿较慢，可先用口令重试（稍候自动同步）');
+  } finally { __prefetchLockBusy = false; }
+}
+
 async function importSyncPackText(txt) {
   const pack = parseSyncPackString(txt);
   const c = getSyncCfg();
@@ -3596,7 +3622,7 @@ function renderLockScreen(errMsg) {
     ${enabled ? `<input type="password" id="lock-pwd" placeholder="请输入访问口令" autocomplete="current-password" value="">
       <div class="lock-err">${esc(errMsg || '')}</div>
       <button class="tool-btn primary" id="lock-submit" style="width:100%;padding:11px;font-size:15px;border-radius:10px">解锁工作台</button>
-      <div class="lock-err" style="color:#7c7266;font-size:12px;margin-top:14px;line-height:1.7">首次使用初始口令：jh202688<br>如果已在电脑上改过口令，请使用你改过的新口令<br>（在「安全与云同步」里可随时修改）</div>`
+      <div class="lock-err" style="color:#7c7266;font-size:12px;margin-top:14px;line-height:1.7">${(db && db.settings && db.settings.lock && db.settings.lock.hash === INITIAL_LOCK.hash) ? '当前仍是初始口令：jh202688（解锁后可在「安全与云同步」修改）' : '请输入你修改后的访问口令（与电脑端私有书库一致）'}</div>`
       : `<div style="margin:20px 0"><button class="tool-btn primary" id="lock-open-btn" style="width:100%;padding:11px;font-size:15px">进入工作台</button></div>`}
   </div>`;
   const inp = document.getElementById('lock-pwd');
