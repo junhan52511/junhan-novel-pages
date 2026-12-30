@@ -261,6 +261,17 @@ mark { background: #ffe08a; color: #222; border-radius: 2px; padding: 0 1px; }
 .sync-banner { margin: 8px 10px 0; padding: 10px 12px; background: #fff5d9; border: 1px solid #e4c268; border-radius: 10px; font-size: 12px; color: #4a3810; line-height: 1.55; flex-shrink: 0; }
 
 
+/* AI 实时思考与流式输出 */
+.reason-box { margin: 2px 0 8px; border: 1px solid var(--border); border-left: 3px solid #8b7ec8; border-radius: 8px; background: var(--panel-bg); font-size: 12px; }
+.reason-box summary { cursor: pointer; padding: 7px 10px; color: var(--muted); font-weight: 600; user-select: none; list-style: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.reason-box summary::-webkit-details-marker { display: none; }
+.reason-box summary::after { content: '展开'; font-size: 11px; font-weight: 400; color: var(--muted); }
+.reason-box[open] summary::after { content: '收起'; }
+.reason-body { padding: 0 10px 9px; color: var(--muted); line-height: 1.65; white-space: pre-wrap; max-height: 280px; overflow-y: auto; border-top: 1px dashed var(--border); padding-top: 8px; font-size: 12px; }
+.reason-box.live .reason-body { max-height: 240px; }
+.live-cursor { display: inline-block; color: var(--accent); animation: jhBlink 1s steps(2, start) infinite; font-weight: 700; }
+@keyframes jhBlink { to { visibility: hidden; } }
+
 </style>
 </head>
 <body>
@@ -2855,22 +2866,121 @@ function recordAiUsage(promptTokens, completionTokens) {
   db.dailyStats[k2] = (db.dailyStats[k2] || 0) + (completionTokens || 0);
 }
 
-async function rawPostLLM(url, body, key, signal, useProxy) {
+function newEmptyLLMStreamAcc() {
+  return { content: '', reasoning: '', toolMap: new Map(), usage: null, sawSse: false, finishReason: null, toolNoteSent: false };
+}
+function applyLLMStreamChunk(acc, chunk, onDelta) {
+  if (!chunk || typeof chunk !== 'object') return;
+  if (chunk.error) throw new Error('模型流式返回错误：' + (chunk.error.message || JSON.stringify(chunk.error)).toString().slice(0, 240));
+  acc.sawSse = true;
+  if (chunk.usage) acc.usage = chunk.usage;
+  const ch = (chunk.choices && chunk.choices[0]) || {};
+  if (ch.finish_reason) acc.finishReason = ch.finish_reason;
+  const delta = ch.delta || ch.message || {};
+  let rc = '';
+  if (typeof delta.reasoning_content === 'string') rc = delta.reasoning_content;
+  else if (typeof delta.reasoning === 'string') rc = delta.reasoning;
+  let ct = '';
+  if (typeof delta.content === 'string') ct = delta.content;
+  else if (Array.isArray(delta.content)) {
+    for (const part of delta.content) {
+      if (!part) continue;
+      if (part.type === 'reasoning' || part.type === 'thinking') rc += (part.text || part.reasoning || '');
+      else if (part.text) ct += part.text;
+    }
+  }
+  if (rc) { acc.reasoning += rc; if (onDelta) onDelta('reasoning', rc, acc); }
+  if (ct) { acc.content += ct; if (onDelta) onDelta('content', ct, acc); }
+  if (Array.isArray(delta.tool_calls) && delta.tool_calls.length) {
+    for (const t of delta.tool_calls) {
+      const idx = t.index !== undefined && t.index !== null ? Number(t.index) : 0;
+      if (!acc.toolMap.has(idx)) acc.toolMap.set(idx, { id: t.id || '', type: 'function', function: { name: '', arguments: '' } });
+      const cur = acc.toolMap.get(idx);
+      if (t.id && !cur.id) cur.id = t.id;
+      if (t.function && t.function.name) cur.function.name += t.function.name;
+      if (t.function && t.function.arguments) cur.function.arguments += t.function.arguments;
+    }
+    if (onDelta && !acc.toolNoteSent) { acc.toolNoteSent = true; onDelta('tool_calls_start', '', acc); }
+  }
+}
+function finishLLMStreamAcc(acc) {
+  const tcs = Array.from(acc.toolMap.entries()).sort((a, b) => a[0] - b[0]).map(([i, v]) => {
+    if (!v.id) v.id = 'call_stream_' + i + '_' + Math.random().toString(36).slice(2, 6);
+    return v;
+  });
+  const msg = { role: 'assistant', content: acc.content };
+  if (tcs.length) msg.tool_calls = tcs;
+  if (acc.reasoning) msg.reasoning_content = acc.reasoning;
+  return { id: 'chatcmpl-stream', object: 'chat.completion', created: Math.floor(Date.now() / 1000), choices: [{ index: 0, message: msg, finish_reason: acc.finishReason || 'stop' }], usage: acc.usage || undefined, __streamed: acc.sawSse, __reasoning: acc.reasoning };
+}
+async function parseLLMHttpResponse(res, onDelta) {
+  const ct = String((res.headers && res.headers.get) ? (res.headers.get('content-type') || '') : '');
+  const status = res.status, ok = res.ok;
+  if (!ok || !res.body || !res.body.getReader || ct.indexOf('application/json') !== -1) {
+    const txt = await res.text();
+    let j = null; try { j = JSON.parse(txt); } catch (e) {}
+    return { status, ok, j, txt };
+  }
+  // 流式读取 SSE（若上游返回非 SSE 普通文本/JSON 也能在结束后兜底按 JSON 解析）
+  const acc = newEmptyLLMStreamAcc();
+  const reader = res.body.getReader();
+  const dec = new TextDecoder('utf-8');
+  let lineBuf = '', dataLines = [], rawAll = '';
+  const flushData = () => {
+    if (!dataLines.length) return;
+    const payloadStr = dataLines.join('\n'); dataLines = [];
+    const s = payloadStr.trim();
+    if (!s || s === '[DONE]') return;
+    let chunk = null;
+    try { chunk = JSON.parse(s); } catch (e) { return; }
+    applyLLMStreamChunk(acc, chunk, onDelta);
+  };
+  const handleLine = (rawLine) => {
+    const line = rawLine.replace(/\r$/, '');
+    if (!line) { flushData(); return; }
+    if (line.indexOf(':') === 0) return; // SSE keep-alive 心跳注释行
+    if (line.slice(0, 5) === 'data:') {
+      if (dataLines.length) flushData(); // 兼容省略空行的代理：新 data 行到来先结算上一条
+      dataLines.push(line.slice(5).replace(/^ /, ''));
+    }
+  };
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    const txtChunk = dec.decode(value, { stream: true });
+    if (rawAll.length < 3000000) rawAll += txtChunk;
+    lineBuf += txtChunk;
+    let nl;
+    while ((nl = lineBuf.indexOf('\n')) !== -1) { const l = lineBuf.slice(0, nl); lineBuf = lineBuf.slice(nl + 1); handleLine(l); }
+  }
+  lineBuf += dec.decode();
+  if (lineBuf) handleLine(lineBuf);
+  flushData();
+  if (!acc.sawSse) {
+    let j = null; try { j = JSON.parse(rawAll || '{}'); } catch (e) {}
+    if (j && j.error) return { status: status || 200, ok: false, j, txt: rawAll };
+    return { status: status || 200, ok: !!(j && j.choices), j, txt: rawAll };
+  }
+  return { status, ok: true, j: finishLLMStreamAcc(acc), txt: '' };
+}
+
+async function rawPostLLM(url, body, key, signal, useProxy, onDelta) {
   if (useProxy) {
     try {
       const r = await fetch('/api/local/ai-proxy', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ baseUrl: url, payload: body, apiKey: key }), signal });
-      const txt = await r.text();
-      if ((r.status === 404 && txt.indexOf('接口不存在') !== -1) || (r.status === 403 && txt.indexOf('白名单') !== -1)) return null; // 兼容未升级旧服务或非白名单自定义地址
-      let j = null; try { j = JSON.parse(txt); } catch (e) {}
-      return { status: r.status, ok: r.ok, j, txt };
-    } catch (e) { return null; }
+      const r2 = await parseLLMHttpResponse(r, onDelta);
+      if ((r2.status === 404 && String(r2.txt || (r2.j && r2.j.error && r2.j.error.message) || '').indexOf('接口不存在') !== -1) || (r2.status === 403 && String(r2.txt || (r2.j && r2.j.error && r2.j.error.message) || '').indexOf('白名单') !== -1)) return null; // 兼容未升级旧服务或非白名单自定义地址
+      return r2;
+    } catch (e) {
+      if (signal && signal.aborted) throw e;
+      if (e && (e.name === 'AbortError' || /timeout|超时|流式/i.test(e.message || ''))) throw e;
+      return null;
+    }
   }
   const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key }, body: JSON.stringify(body), signal });
-  const txt = await res.text();
-  let j = null; try { j = JSON.parse(txt); } catch (e) {}
-  return { status: res.status, ok: res.ok, j, txt };
+  return await parseLLMHttpResponse(res, onDelta);
 }
-async function callLLMOnce(messages, useTools, signal) {
+async function callLLMOnce(messages, useTools, signal, onDelta) {
   ensureAiSchemasEnhanced();
   const key = await resolveAiKey();
   if (!key) throw new Error('NO_KEY');
@@ -2878,34 +2988,66 @@ async function callLLMOnce(messages, useTools, signal) {
   if (!base) throw new Error('未配置模型接口地址 Base URL');
   const url = /\/chat\/completions$/.test(base) ? base : base + '/chat/completions';
   const modelName = db.settings.aiModel || 'deepseek-chat';
-  const body = { model: modelName, messages, temperature: db.settings.aiTemperature ?? 0.7, max_tokens: Math.min(Number(db.settings.aiMaxTokens) || 4096, 32768), stream: false };
+  const wantStream = typeof onDelta === 'function';
+  const body = { model: modelName, messages, temperature: db.settings.aiTemperature ?? 0.7, max_tokens: Math.min(Number(db.settings.aiMaxTokens) || 4096, 32768), stream: wantStream };
+  if (wantStream) body.stream_options = { include_usage: true };
   const wantTools = useTools && window.__NO_TOOLS_MODELS__.indexOf(modelName) === -1;
   if (wantTools) { body.tools = AI_TOOL_SCHEMAS; body.tool_choice = 'auto'; }
-  const useLocalProxy = isLocalServerMode();
-  const sendCur = async () => { const r1 = useLocalProxy ? await rawPostLLM(url, body, key, signal, true) : null; return r1 || await rawPostLLM(url, body, key, signal, false); };
-  const errTextOf = r => (r.j && r.j.error && r.j.error.message) || (r.j && r.j.message) || r.txt || '';
-  let res = await sendCur();
-  // 部分免费小模型不支持原生 tools 参数：自动去掉 tools 重试，走 JSON 动作块模式
-  if (!res.ok && body.tools && (res.status === 400 || res.status === 422)) {
-    const em = errTextOf(res);
-    if (/tools|tool_calls|tool_choice|functions\b|tool 参数|不支持.*工具/i.test(em)) {
-      if (window.__NO_TOOLS_MODELS__.indexOf(modelName) === -1) window.__NO_TOOLS_MODELS__.push(modelName);
-      delete body.tools; delete body.tool_choice;
+
+  // 内层控制器：把「排队首字节超时 120s / 流内空闲超时 90s」与用户点「停止」区分开
+  const inner = new AbortController();
+  let timeoutKind = '';
+  const onOuterAbort = () => { timeoutKind = ''; inner.abort(); };
+  if (signal) { if (signal.aborted) inner.abort(); else signal.addEventListener('abort', onOuterAbort); }
+  let ttfbTimer = null, idleTimer = null;
+  const armFirstByte = () => { clearTimeout(ttfbTimer); ttfbTimer = setTimeout(() => { timeoutKind = 'first'; inner.abort(); }, 120000); };
+  const armIdle = () => {
+    clearTimeout(ttfbTimer); if (idleTimer) clearTimeout(idleTimer);
+    idleTimer = setTimeout(() => { timeoutKind = 'idle'; inner.abort(); }, 90000);
+  };
+  armFirstByte();
+  const wrappedOnDelta = onDelta ? (kind, deltaTxt, acc) => { armIdle(); onDelta(kind, deltaTxt, acc); } : undefined;
+
+  try {
+    const useLocalProxy = isLocalServerMode();
+    const sendCur = async () => { const r1 = useLocalProxy ? await rawPostLLM(url, body, key, inner.signal, true, wrappedOnDelta) : null; return r1 || await rawPostLLM(url, body, key, inner.signal, false, wrappedOnDelta); };
+    const errTextOf = r => (r.j && r.j.error && r.j.error.message) || (r.j && r.j.message) || r.txt || '';
+    let res = await sendCur();
+    // 极少数免费网关不支持 stream 参数：自动回退非流式重试一次
+    if (!res.ok && body.stream && (res.status === 400 || res.status === 422)) {
+      const em = errTextOf(res);
+      if (/stream|流式/i.test(em) && /not supported|unsupported|不支持|invalid|unknown/i.test(em)) { body.stream = false; delete body.stream_options; res = await sendCur(); }
+    }
+    // 部分免费小模型不支持原生 tools 参数：自动去掉 tools 重试，走 JSON 动作块模式
+    if (!res.ok && body.tools && (res.status === 400 || res.status === 422)) {
+      const em = errTextOf(res);
+      if (/tools|tool_calls|tool_choice|functions\b|tool 参数|不支持.*工具/i.test(em)) {
+        if (window.__NO_TOOLS_MODELS__.indexOf(modelName) === -1) window.__NO_TOOLS_MODELS__.push(modelName);
+        delete body.tools; delete body.tool_choice;
+        res = await sendCur();
+      }
+    }
+    // 部分免费平台限制 max_tokens 上限（如最高 4096）：超限自动降档重试两次
+    for (let attempt = 0; attempt < 2 && !res.ok && (res.status === 400 || res.status === 422) && /max_tokens|max_completion_tokens/i.test(errTextOf(res)) && body.max_tokens > 2048; attempt++) {
+      body.max_tokens = body.max_tokens > 4096 ? 4096 : 2048;
       res = await sendCur();
     }
+    if (!res.ok) {
+      let msg = errTextOf(res).slice(0, 260) || ('HTTP ' + res.status);
+      throw new Error(`HTTP ${res.status}：${msg}`);
+    }
+    const j = res.j;
+    if (!j || !j.choices || !j.choices.length) throw new Error('模型返回格式异常：' + (res.txt || '').slice(0, 200));
+    return j;
+  } catch (e) {
+    if (timeoutKind && e && e.name === 'AbortError') {
+      throw new Error(timeoutKind === 'first' ? '模型排队等待开始回复超过 120 秒仍未开始输出（免费模型高峰拥堵），已自动断开。建议换 DeepSeek-V4.1-Flash 或硅基 Qwen3-8B 重试。' : '模型流式输出中途超过 90 秒没有新内容，已自动停止。下方已保留此前生成的部分思考与内容。');
+    }
+    throw e;
+  } finally {
+    clearTimeout(ttfbTimer); if (idleTimer) clearTimeout(idleTimer);
+    if (signal) signal.removeEventListener('abort', onOuterAbort);
   }
-  // 部分免费平台限制 max_tokens 上限（如最高 4096）：超限自动降档重试两次
-  for (let attempt = 0; attempt < 2 && !res.ok && (res.status === 400 || res.status === 422) && /max_tokens|max_completion_tokens/i.test(errTextOf(res)) && body.max_tokens > 2048; attempt++) {
-    body.max_tokens = body.max_tokens > 4096 ? 4096 : 2048;
-    res = await sendCur();
-  }
-  if (!res.ok) {
-    let msg = errTextOf(res).slice(0, 260) || ('HTTP ' + res.status);
-    throw new Error(`HTTP ${res.status}：${msg}`);
-  }
-  const j = res.j;
-  if (!j || !j.choices || !j.choices.length) throw new Error('模型返回格式异常：' + (res.txt || '').slice(0, 200));
-  return j;
 }
 
 const AI_WRITE_KINDS = ['set_book_outline','upsert_volume','batch_set_chapter_outlines','create_chapter','write_chapter_content','rename_chapter','set_chapter_status','upsert_character','upsert_world_item','add_note'].concat(EXT_WRITE_TOOL_NAMES);
@@ -3028,6 +3170,9 @@ async function sendAiMessage(rawText, presetMode) {
   const toolTrace = [];
   const failedSigs = new Set();
   const turnCtx = { createdBooks: [], lastCreatedBookId: '', lastCreatedBookTitle: '' };
+  let currentLive = null, lastLivePaintAt = 0, lastStatusPaintAt = 0, finalText = '';
+  const allReasoningParts = [];
+  let totalReasoningSec = 0;
   try {
     const ctxBlock = buildContextBlockForAI();
     const history = visibleItems(db.aiMessages).filter(m => m.convId === conv.id && m.id !== userMsg.id && (m.role === 'user' || m.role === 'assistant')).slice(-12).map(m => ({ role: m.role, content: String(m.content || '').slice(0, 6000) }));
@@ -3081,11 +3226,31 @@ async function sendAiMessage(rawText, presetMode) {
 
     const maxRounds = looksLikeBlueprintRequest(text) ? 16 : 10;
     const fullBlueprintWant = looksLikeBlueprintRequest(text) && /(大纲|细纲|骨架|人物|设定|规划|章)/.test(text);
-    let finalText = '', didForceRetry = false, noToolsHintAdded = false, noProgressNudged = false, didBlueprintNudge = false, navSuccessCount = 0;
+    let didForceRetry = false, noToolsHintAdded = false, noProgressNudged = false, didBlueprintNudge = false, navSuccessCount = 0;
+    window.__aiStreamTimer = setInterval(() => { if (window.__aiLiveStream && typeof updateLiveStreamDom === 'function') updateLiveStreamDom(false, true); }, 800);
+
+    const paintLive = (force) => {
+      const t = Date.now();
+      if (force || t - lastLivePaintAt > 90) { lastLivePaintAt = t; if (typeof updateLiveStreamDom === 'function') updateLiveStreamDom(false, false); }
+      if (force || t - lastStatusPaintAt > 450) {
+        lastStatusPaintAt = t;
+        const lv = window.__aiLiveStream;
+        if (lv) {
+          if (lv.toolNote) ui.aiStatusText = lv.toolNote;
+          else if (lv.content) ui.aiStatusText = `正在输出回复（第 ${lv.round} 轮，已生成 ${lv.content.length} 字）…`;
+          else if (lv.reasoning) ui.aiStatusText = `正在思考（第 ${lv.round} 轮，思考已写 ${lv.reasoning.length} 字）…`;
+          else ui.aiStatusText = `已连接模型，等待开始输出（第 ${lv.round + 1} 轮排队中）…`;
+          if (typeof renderAiStatusOnly === 'function') renderAiStatusOnly();
+        }
+      }
+    };
 
     for (let round = 0; round < maxRounds; round++) {
       ui.aiStatusText = `模型思考与调用工具中（第 ${round + 1} 轮，已整理 ${turnActions.length} 项预览）…`;
       renderAiStatusOnly();
+      currentLive = { active: true, round: round + 1, reasoning: '', content: '', reasoningDone: false, reasoningStartMs: now(), reasoningEndMs: 0, toolNote: '', pushed: false, lastContent: '' };
+      window.__aiLiveStream = currentLive;
+      if (typeof renderAiMessagesList === 'function') renderAiMessagesList();
       const modelName = db.settings.aiModel || 'deepseek-chat';
       const nativeToolsOn = window.__NO_TOOLS_MODELS__.indexOf(modelName) === -1;
       if (!nativeToolsOn && !noToolsHintAdded) {
@@ -3095,7 +3260,30 @@ async function sendAiMessage(rawText, presetMode) {
       if (round >= maxRounds - 2) {
         apiMsgs.push({ role: 'user', content: '【轮次提醒】工具交互接近上限，请把剩余细纲用 1~2 次调用尽量补齐，然后立刻输出最终简短中文总结并提醒用户点击「确认执行选中项」，不要再开新话题。' });
       }
-      const resp = await callLLMOnce(apiMsgs, true, controller.signal);
+      const onStreamDelta = (kind, deltaTxt, acc) => {
+        if (controller.signal.aborted) return;
+        if (kind === 'reasoning') { currentLive.reasoning += deltaTxt; }
+        else if (kind === 'content') {
+          if (currentLive.reasoning && !currentLive.reasoningDone) { currentLive.reasoningDone = true; currentLive.reasoningEndMs = now(); }
+          currentLive.content += deltaTxt;
+        } else if (kind === 'tool_calls_start') {
+          if (currentLive.reasoning && !currentLive.reasoningDone) { currentLive.reasoningDone = true; currentLive.reasoningEndMs = now(); }
+        }
+        paintLive(false);
+      };
+      const resp = await callLLMOnce(apiMsgs, true, controller.signal, onStreamDelta);
+      if (currentLive) {
+        currentLive.content = (resp.choices[0].message.content || currentLive.content || '');
+        const roundRc = String(resp.choices[0].message.reasoning_content || currentLive.reasoning || '').trim();
+        if (roundRc && !currentLive.pushed) { allReasoningParts.push(roundRc); currentLive.pushed = true; }
+        if (currentLive.reasoning && currentLive.reasoningStartMs) {
+          const endMs = currentLive.reasoningEndMs || now();
+          const sec = Math.round((endMs - currentLive.reasoningStartMs) / 100) / 10;
+          if (sec > 0 && sec < 3600) totalReasoningSec = Math.round((totalReasoningSec + sec) * 10) / 10;
+          currentLive.reasoningEndMs = endMs;
+        }
+        currentLive.reasoningDone = true;
+      }
       const usage = resp.usage || {};
       totIn += usage.prompt_tokens || 0; totOut += usage.completion_tokens || 0;
       const msg = resp.choices[0].message;
@@ -3106,6 +3294,7 @@ async function sendAiMessage(rawText, presetMode) {
         let roundProgress = 0;
         for (const tc of tcs) {
           const fnName = tc.function && tc.function.name || '';
+          if (currentLive) { currentLive.toolNote = `第 ${round + 1} 轮思考完毕，正在执行工具：${fnName} …`; paintLive(true); }
           let args = {}; let argErr = null;
           try { args = JSON.parse((tc.function && tc.function.arguments) || '{}'); } catch (e) { argErr = e.message; }
           let out;
@@ -3176,24 +3365,38 @@ async function sendAiMessage(rawText, presetMode) {
     if (!turnActions.length && navSuccessCount === 0 && looksLikeWriteRequest(text)) {
       finalText += '\n\n---\n提示：当前模型这轮最终只回了文字没生成可执行预览。你可以：①直接再发一句“请立刻调用工具执行，别只回文字”；②换下方「免费整理原文进细纲」按钮（0 消耗、本地按章解析）；③在「接口设置」换「魔搭免费 Qwen3.8-27B」或 DeepSeek。';
     }
-    const aiMsg = { id: uid(), convId: conv.id, role: 'assistant', content: finalText, actions: turnActions, actionStatus: turnActions.length ? 'pending' : 'none', toolTrace: toolTrace.slice(0, 40), usage: { in: totIn, out: totOut }, createdAt: now(), updatedAt: now() };
+    const allReasoningText = allReasoningParts.join('\n\n──────── 下一轮思考 ────────\n\n').trim();
+    const aiMsg = { id: uid(), convId: conv.id, role: 'assistant', content: finalText, actions: turnActions, actionStatus: turnActions.length ? 'pending' : 'none', toolTrace: toolTrace.slice(0, 40), reasoning: allReasoningText, reasoningSeconds: totalReasoningSec, usage: { in: totIn, out: totOut }, createdAt: now(), updatedAt: now() };
     db.aiMessages.push(aiMsg);
     conv.updatedAt = now(); touchMeta();
     persistNow('ai_reply');
   } catch (e) {
     recordAiUsage(totIn, totOut);
+    const userStopped = !!(controller.signal && controller.signal.aborted);
+    const partialRounds = currentLive && currentLive.pushed ? allReasoningParts.slice() : allReasoningParts.slice();
+    if (currentLive && !currentLive.pushed && currentLive.reasoning && currentLive.reasoning.trim()) partialRounds.push(currentLive.reasoning.trim());
+    const partialReasoning = partialRounds.join('\n\n──────── 下一轮思考 ────────\n\n').trim();
+    const partialSec = totalReasoningSec + (currentLive && currentLive.reasoning && !currentLive.reasoningEndMs ? Math.max(0, Math.round((now() - currentLive.reasoningStartMs) / 100) / 10) : 0);
     let msg = e.message || String(e);
-    if (e.name === 'AbortError') msg = '已停止生成。';
-    else {
+    let outContent = '';
+    if (userStopped || e.name === 'AbortError') {
+      const pText = (currentLive && currentLive.content && currentLive.content.trim()) || (finalText && finalText.trim()) || '';
+      msg = '已手动停止生成（已生成的思考与内容已保留在下方）。';
+      outContent = pText ? pText + '\n\n---\n⏹ 已手动停止生成' : msg;
+    } else {
       if (e.message === 'NO_KEY') msg = '未找到 API Key，请先到「接口设置」填写 API Key。';
       else if (msg.includes('401') || msg.includes('Incorrect API key')) msg = `接口鉴权失败（401）：${msg}\n请检查「接口设置」里的 API Key 是否正确、是否复制了多余空格。`;
       else if (msg.includes('402') || msg.includes('insufficient') || msg.includes('余额')) msg = `模型账户余额不足（${msg}）。\n这只影响 AI 功能，本地写作、字数统计、免费拆章解析和本地错别字校对照样能用。\n也可以去「接口设置」切换到免费模型（魔搭免费 / 硅基流动免费）。`;
       else if (msg.includes('429') || msg.toLowerCase().includes('rate limit')) msg = `免费接口触发限流（429）：${msg}\n免费模型有每分钟调用次数/Token 上限，稍等 30–60 秒再发一次即可；也可在「接口设置」换另一个免费平台（魔搭 ↔ 硅基流动互备）。`;
       else if (msg.includes('Failed to fetch') || msg.includes('NetworkError') || msg.includes('Load failed')) msg = `网络请求失败（跨域或网络不通）：${msg}\n若是智谱接口：它不允许手机浏览器直接跨域调用，电脑端请确认本地服务已更新（本地会自动走本机中转），iPhone 手机端请在「接口设置」选「魔搭免费」或「硅基流动免费」（这两个电脑手机都已实测跨域直通）。`;
+      const pText = (currentLive && currentLive.content && currentLive.content.trim()) || '';
+      outContent = msg + (pText ? `\n\n已生成到一半的正文片段：\n${pText}` : '') + (turnActions.length ? `\n\n（在报错前模型已生成了 ${turnActions.length} 项预览，你可以选择执行或取消）` : '');
     }
-    db.aiMessages.push({ id: uid(), convId: conv.id, role: 'assistant', content: msg + (turnActions.length ? `\n\n（在报错前模型已生成了 ${turnActions.length} 项预览，你可以选择执行或取消）` : ''), actions: turnActions, actionStatus: turnActions.length ? 'pending' : 'none', toolTrace: toolTrace.slice(0, 40), createdAt: now(), updatedAt: now() });
+    db.aiMessages.push({ id: uid(), convId: conv.id, role: 'assistant', content: outContent, actions: turnActions, actionStatus: turnActions.length ? 'pending' : 'none', toolTrace: toolTrace.slice(0, 40), reasoning: partialReasoning, reasoningSeconds: Math.round(partialSec * 10) / 10, createdAt: now(), updatedAt: now() });
     touchMeta(); persistNow('ai_err');
   } finally {
+    if (window.__aiStreamTimer) { clearInterval(window.__aiStreamTimer); window.__aiStreamTimer = null; }
+    window.__aiLiveStream = null;
     ui.aiBusy = false; ui.aiStatusText = ''; ui.aiAbort = null;
     renderAiPanelBodyOnly();
     renderStatusbar();
@@ -3906,7 +4109,7 @@ function renderAiPanel(container) {
       <div class="row-between mt8">
         <span class="muted" style="font-size:11px">Enter 发送 · 写操作先预览</span>
         <div class="row" style="gap:5px">
-          ${ui.aiBusy ? `<button class="tool-btn danger" id="ai-stop">停止</button>` : ''}
+          <button class="tool-btn danger" id="ai-stop" style="${ui.aiBusy ? '' : 'display:none'}">停止</button>
           <button class="tool-btn primary" id="ai-send" ${ui.aiBusy ? 'disabled' : ''}>${ui.aiBusy ? '处理中…' : '发送'}</button>
         </div>
       </div>
@@ -3965,10 +4168,12 @@ function renderAiPanelBodyOnly() {
   renderAiStatusOnly();
   const btn = document.getElementById('ai-send');
   if (btn) { btn.disabled = !!ui.aiBusy; btn.textContent = ui.aiBusy ? '处理中…' : '发送'; }
+  const stopBtn = document.getElementById('ai-stop');
+  if (stopBtn) stopBtn.style.display = ui.aiBusy ? '' : 'none';
 }
 function renderAiMessagesList() {
   const box = document.getElementById('ai-msgs'); if (!box) return;
-  const stickBottom = box.scrollHeight - box.scrollTop - box.clientHeight < 120 || ui.aiBusy;
+  const stickBottom = window.__aiLiveStream ? (box.scrollHeight - box.scrollTop - box.clientHeight < 200) : (box.scrollHeight - box.scrollTop - box.clientHeight < 120 || ui.aiBusy);
   const b = activeBook();
   const msgs = visibleItems(db.aiMessages).filter(m => m.convId === ui.aiConvId).sort((a, c) => (a.createdAt || 0) - (c.createdAt || 0));
   let html = '';
@@ -3988,7 +4193,7 @@ function renderAiMessagesList() {
   for (const m of msgs) {
     const isUser = m.role === 'user';
     const canParse = isUser && m.content.length > 60 && (/第[0-9零一二三四五六七八九十百千万]+\s*章/.test(m.content) || m.content.split('\n').length > 6);
-    let inner = `<div style="white-space:pre-wrap">${esc(m.content)}</div>`;
+    let inner = (m.reasoning ? `<details class="reason-box"><summary>🧠 思考过程${m.reasoningSeconds ? '（用时约 ' + m.reasoningSeconds + ' 秒）' : ''}</summary><div class="reason-body">${esc(m.reasoning)}</div></details>` : '') + `<div style="white-space:pre-wrap">${esc(m.content)}</div>`;
     if (m.toolTrace && m.toolTrace.length) {
       inner += `<details class="mt8" style="font-size:11px;color:var(--muted)"><summary style="cursor:pointer">🔧 本次实际执行动作记录（${m.toolTrace.length} 步，点看明细）</summary><div style="margin-top:4px;padding:6px 8px;background:var(--panel-bg);border-radius:6px;line-height:1.7">${m.toolTrace.map(t => `<div>• ${esc(t)}</div>`).join('')}</div></details>`;
     }
@@ -4015,6 +4220,7 @@ function renderAiMessagesList() {
     if (canParse) inner += `<div class="msg-actions"><button data-parsemsg="${m.id}" style="color:var(--green);border-color:var(--green);font-weight:600">⚡ 免费本地拆章进细纲（不用模型/0积分）</button></div>`;
     html += `<div class="${isUser ? 'msg user' : 'msg ai'}">${inner}</div>`;
   }
+  html += buildLiveStreamHtml();
   box.innerHTML = html;
   box.querySelectorAll('[data-runacts]').forEach(btn => btn.onclick = () => {
     const mid = btn.dataset.runacts;
@@ -4027,6 +4233,46 @@ function renderAiMessagesList() {
   box.querySelectorAll('[data-gosettings]').forEach(btn => btn.onclick = openAiSettingsModal);
   box.querySelectorAll('[data-parsemsg]').forEach(btn => btn.onclick = () => { const m = db.aiMessages.find(x => x.id === btn.dataset.parsemsg); if (m) openFreeParserModal(m.content); });
   if (stickBottom) box.scrollTop = box.scrollHeight;
+}
+
+function buildLiveStreamHtml() {
+  if (!ui.aiBusy || !window.__aiLiveStream) return '';
+  const lv = window.__aiLiveStream;
+  const reasonLabel = lv.reasoning
+    ? (lv.reasoningDone ? `🧠 已思考${lv.reasoningEndMs && lv.reasoningStartMs ? '（用时约 ' + Math.max(1, Math.round((lv.reasoningEndMs - lv.reasoningStartMs) / 1000)) + ' 秒）' : ''} · 思考过程` : '🧠 正在思考…（实时输出）')
+    : (lv.content ? '正在生成回复…' : '已连接模型，等待思考或回复…');
+  const hasReasonBox = !!lv.reasoning || !lv.content;
+  return `<div class="msg ai" id="ai-live-bubble">
+    ${hasReasonBox ? `<details class="reason-box live" id="ai-live-reason-det"${lv.reasoningDone ? '' : ' open'}><summary id="ai-live-reason-title">${esc(reasonLabel)}</summary><div class="reason-body" id="ai-live-reason-text">${esc(lv.reasoning || '正在等待模型开始思考（免费模型高峰可能需要几秒到几十秒排队）…')}</div></details>` : ''}
+    <div style="white-space:pre-wrap" id="ai-live-content-text">${esc(lv.content)}</div>${lv.toolNote ? `<div class="muted mt8" style="font-size:11.5px">⚙️ ${esc(lv.toolNote)}</div>` : '<span class="live-cursor">▍</span>'}
+  </div>`;
+}
+function updateLiveStreamDom(forceRender, fromTimer) {
+  const lv = window.__aiLiveStream;
+  const box = document.getElementById('ai-msgs');
+  if (!lv || !ui.aiBusy) { if (box && document.getElementById('ai-live-bubble')) renderAiMessagesList(); return; }
+  if (!box) return;
+  if (forceRender || !document.getElementById('ai-live-bubble')) {
+    renderAiMessagesList();
+    return;
+  }
+  const rText = document.getElementById('ai-live-reason-text');
+  const cText = document.getElementById('ai-live-content-text');
+  if ((lv.reasoning && !rText) || (lv.content && !cText) || (lv.toolNote && box.querySelector('.live-cursor'))) { renderAiMessagesList(); return; }
+  if (rText) {
+    const newTxt = lv.reasoning || '正在等待模型开始思考（免费模型高峰可能需要几秒到几十秒排队）…';
+    if (rText.textContent !== newTxt) rText.textContent = newTxt;
+    if (!lv.reasoningDone) rText.scrollTop = rText.scrollHeight;
+  }
+  const rTitle = document.getElementById('ai-live-reason-title');
+  if (rTitle) {
+    const nt = lv.reasoning ? (lv.reasoningDone ? '🧠 已思考' + (lv.reasoningEndMs && lv.reasoningStartMs ? '（用时约 ' + Math.max(1, Math.round((lv.reasoningEndMs - lv.reasoningStartMs) / 1000)) + ' 秒）' : '') + ' · 思考过程' : '🧠 正在思考…（实时输出）') : '正在生成回复…';
+    if (rTitle.textContent !== nt) rTitle.textContent = nt;
+  }
+  const det = document.getElementById('ai-live-reason-det');
+  if (det && lv.reasoningDone && !lv._autoCollapsed && (lv.content || lv.toolNote)) { det.open = false; lv._autoCollapsed = true; }
+  if (cText && cText.textContent !== lv.content) cText.textContent = lv.content;
+  if (!fromTimer && box.scrollHeight - box.scrollTop - box.clientHeight < 200) box.scrollTop = box.scrollHeight;
 }
 
 function renderOutlinePanel(body) {
