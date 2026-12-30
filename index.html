@@ -1296,7 +1296,7 @@ function preserveLiveEditorInto(targetDb) {
 
 async function performCloudSync(reason, manual) {
   if (!syncConfigured()) { setSyncStatusText('未开启云同步 · 本地已自动保存'); return false; }
-  if (syncInFlight) { syncDirty = true; return false; }
+  if (syncInFlight) return false; // 并发轮询只跳过，不伪造脏标记
   syncInFlight = true;
   syncFirstDirtyAt = 0;
   clearTimeout(syncTimer); syncTimer = null;
@@ -1344,6 +1344,7 @@ async function performCloudSync(reason, manual) {
 
         const canSkipDownload = !useRemoteOnly && syncDirty && m.exists && m.sha === cfgNow.lastSha;
         if (m.exists && !canSkipDownload) {
+          setSyncStatusText(syncDirty ? '正在拉取云端改动并合并…' : '正在拉取云端最新书稿…');
           const full = await fetchRemoteByMeta(m, cfgNow);
           remoteData = full.data; remoteSha = full.sha;
         }
@@ -1466,7 +1467,7 @@ function startSyncPolling() {
     tickCount++;
     const isVisible = document.visibilityState === 'visible';
     if (!isVisible && tickCount % 3 !== 0) return;
-    if (syncDirty) return; // 本地有未推送改动时优先走自动推送，不做空拉
+    if (syncInFlight || syncTimer || syncMaxWaitTimer) return; // 正在同步或已有排程推送时跳过，其余情况正常核对
     performCloudSync('poll', false);
   }, 8000);
 }
@@ -3734,8 +3735,8 @@ function unlockSuccess(pwd) {
   initDefaultTabsIfEmpty();
   renderAll();
   startSyncPolling();
-  if (syncConfigured()) performCloudSync('startup', false);
-  setSyncStatusText(syncConfigured() ? '云端已配置 · 准备同步' : '本地书库已自动保存');
+  if (syncConfigured()) { setSyncStatusText('正在连接云端书库…'); performCloudSync('startup', false); }
+  else { setSyncStatusText('本地书库已自动保存'); }
 }
 function lockNow() {
   captureEditorToDB();
