@@ -65,6 +65,9 @@ button:disabled { opacity: .5; cursor: not-allowed; }
 .global-book-sel { max-width: 230px; padding: 5px 8px; border-radius: 7px; border: 1px solid var(--border); background: var(--paper-bg); }
 .top-spacer { flex: 1; }
 .main-grid { flex: 1; display: grid; grid-template-columns: 268px minmax(0,1fr) 380px; min-height: 0; }
+.main-grid > .leftbar { grid-column: 1; grid-row: 1; }
+.main-grid > .center { grid-column: 2; grid-row: 1; }
+.main-grid > .rightbar { grid-column: 3; grid-row: 1; }
 body.left-collapsed .main-grid { grid-template-columns: 0 minmax(0,1fr) 380px; }
 body.right-collapsed .main-grid { grid-template-columns: 268px minmax(0,1fr) 0; }
 body.left-collapsed.right-collapsed .main-grid, body.focus-mode .main-grid { grid-template-columns: 0 minmax(0,1fr) 0; }
@@ -235,10 +238,10 @@ mark { background: #ffe08a; color: #222; border-radius: 2px; padding: 0 1px; }
   .global-book-sel { max-width: 120px; font-size: 12px; padding: 4px 5px; }
   .top-global .hide-mobile { display: none !important; }
   .main-grid, body.left-collapsed .main-grid, body.right-collapsed .main-grid, body.left-collapsed.right-collapsed .main-grid { grid-template-columns: 0 minmax(0,1fr) 0; }
-  .leftbar { position: fixed; top: 46px; bottom: 50px; left: 0; width: min(300px, 86vw); z-index: 830; transform: translateX(-102%); transition: transform .2s; box-shadow: var(--shadow); }
+  .leftbar { position: fixed; top: 46px; bottom: calc(74px + env(safe-area-inset-bottom, 0px)); left: 0; width: min(300px, 86vw); z-index: 830; transform: translateX(-102%); transition: transform .2s; box-shadow: var(--shadow); }
   body.left-drawer-open .leftbar { transform: translateX(0); }
   body.left-drawer-open .drawer-mask, body.right-drawer-open .drawer-mask { display: block; }
-  .rightbar { top: 46px; bottom: 50px; width: 94vw; }
+  .rightbar { top: 46px; bottom: calc(74px + env(safe-area-inset-bottom, 0px)); width: 94vw; }
   .tabs-bar { display: none; }
   .toolbar { gap: 4px; padding: 5px 6px; overflow-x: auto; flex-wrap: nowrap; }
   .toolbar .hide-mob { display: none !important; }
@@ -255,6 +258,7 @@ mark { background: #ffe08a; color: #222; border-radius: 2px; padding: 0 1px; }
   .modal { width: calc(100vw - 16px); max-width: calc(100vw - 16px); max-height: 92dvh; }
   .toast-wrap { bottom: 110px; }
 }
+.sync-banner { margin: 8px 10px 0; padding: 10px 12px; background: #fff5d9; border: 1px solid #e4c268; border-radius: 10px; font-size: 12px; color: #4a3810; line-height: 1.55; flex-shrink: 0; }
 
 
 </style>
@@ -361,7 +365,7 @@ async function idbSet(key, val) {
   } catch (e) { return false; }
 }
 
-function isLocalServerMode() { return (location.hostname === '127.0.0.1' || location.hostname === 'localhost') && location.protocol.startsWith('http'); }
+function isLocalServerMode() { return !window.__JH_FORCE_WEB_MODE__ && (location.hostname === '127.0.0.1' || location.hostname === 'localhost') && location.protocol.startsWith('http'); }
 let diskSaveTimer = null, lastDiskSaveAt = 0;
 function scheduleDiskSave() {
   if (!isLocalServerMode() || !db) return;
@@ -552,11 +556,12 @@ function ensureFirstChapterOpen() {
   if (chs[0]) { state.activeChapterId = chs[0].id; openChapterTab(chs[0].id); }
 }
 function openChapterTab(chId) {
-  if (!ui.tabs.includes(chId)) ui.tabs.push(chId);
+  if (!ui.tabs.includes('ch:' + chId)) ui.tabs.push('ch:' + chId);
   ui.activeTab = 'ch:' + chId;
   state.activeChapterId = chId;
   ui.view = 'chapter';
   ui.mobileSheet = '';
+  if (typeof window !== 'undefined' && window.innerWidth <= 900) document.body.classList.remove('left-drawer-open');
 }
 function openViewTab(view, label) {
   const key = 'v:' + view;
@@ -1209,7 +1214,13 @@ async function performCloudSync(reason, manual) {
       if (typeof captureEditorToDB === 'function') captureEditorToDB();
       const cfg = getSyncCfg();
       const remote = await readRemoteDb(cfg);
-      const merged = remote.exists ? mergeDB(db, remote.data) : normalizeDB(JSON.parse(JSON.stringify(db)));
+      const useRemoteOnly = !!window.__USE_REMOTE_ON_FIRST_PULL__ && remote.exists;
+      const merged = remote.exists ? (useRemoteOnly ? normalizeDB(JSON.parse(JSON.stringify(remote.data))) : mergeDB(db, remote.data)) : normalizeDB(JSON.parse(JSON.stringify(db)));
+      if (useRemoteOnly) {
+        window.__USE_REMOTE_ON_FIRST_PULL__ = false;
+        try { localStorage.setItem('jh_fresh_demo', '0'); } catch (e) {}
+        window.__RESET_UI_AFTER_MERGE__ = true;
+      }
       // 若远端合并结果与本地有差异或本地有新改动，则推回云端
       const needPush = !remote.exists || JSON.stringify(merged) !== JSON.stringify(remote.data) || syncDirty || reason === 'force';
       if (needPush) {
@@ -1221,7 +1232,9 @@ async function performCloudSync(reason, manual) {
           cfg.lastSha = newSha; cfg.lastSyncAt = now(); saveSyncCfg(cfg);
           syncDirty = false;
           setSyncStatusText('云端已同步 ' + fmtClock(cfg.lastSyncAt));
+          resetUiAfterRemoteReplace();
           if (typeof refreshAfterExternalSync === 'function') refreshAfterExternalSync();
+          if (typeof renderSyncBanner === 'function') renderSyncBanner();
           return true;
         } catch (err) {
           if ((err.status === 409 || err.status === 422) && attempt < 3) { await new Promise(r => setTimeout(r, 800 + attempt * 700)); continue; }
@@ -1232,6 +1245,9 @@ async function performCloudSync(reason, manual) {
         await flushIDBNow();
         cfg.lastSyncAt = now(); saveSyncCfg(cfg);
         setSyncStatusText('云端已是最新 ' + fmtClock(cfg.lastSyncAt));
+        resetUiAfterRemoteReplace();
+        if (useRemoteOnly && typeof refreshAfterExternalSync === 'function') refreshAfterExternalSync();
+        if (typeof renderSyncBanner === 'function') renderSyncBanner();
         return true;
       }
     }
@@ -1355,16 +1371,104 @@ async function setupGithubSyncFull(opts, progressFn) {
   return { login, dataRepo, pagesUrl, token };
 }
 
+function resetUiAfterRemoteReplace() {
+  if (!window.__RESET_UI_AFTER_MERGE__) return;
+  window.__RESET_UI_AFTER_MERGE__ = false;
+  try {
+    state.activeBookId = null; state.activeChapterId = null;
+    ui.tabs = []; ui.activeTab = ''; ui.view = 'chapter';
+    activeBook();
+    if (typeof initDefaultTabsIfEmpty === 'function') initDefaultTabsIfEmpty();
+    if (typeof saveUiLocal === 'function') saveUiLocal();
+  } catch (e) {}
+}
 function makeSyncPackString(login, dataRepo, branch, pagesUrl, token) {
   const pack = { v: 1, owner: login, repo: dataRepo, branch: branch || 'main', pagesUrl: pagesUrl || '', token };
   return b64EncodeUtf8(JSON.stringify(pack));
 }
+function makeSyncMagicLink(pagesUrl, packStr) {
+  const b64url = packStr.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const base = pagesUrl || 'https://junhan52511.github.io/junhan-novel-pages/';
+  return base.replace(/#.*$/, '') + '#pack=' + b64url;
+}
 function parseSyncPackString(str) {
-  const s = String(str || '').trim();
+  let s = String(str || '').trim();
   if (!s) throw new Error('请粘贴配置串');
-  const obj = JSON.parse(s.startsWith('http') ? '{}' : b64DecodeUtf8(s));
-  if (!obj.token || !obj.owner || !obj.repo) throw new Error('配置串格式不对，请复制完整配置串');
+  const hm = s.match(/[#&]pack=([^&#\s]+)/);
+  if (hm) s = decodeURIComponent(hm[1]);
+  else if (s.startsWith('eyJ') === false && s.indexOf('{') === 0) { /* raw json */ }
+  s = s.replace(/-/g, '+').replace(/_/g, '/').replace(/\s+/g, '');
+  while (s.length % 4) s += '=';
+  const obj = JSON.parse(s.startsWith('{') ? s : b64DecodeUtf8(s));
+  if (!obj.token || !obj.owner || !obj.repo) throw new Error('配置串格式不对，请复制完整配置串或整条一键链接');
   return obj;
+}
+function applyHashPackIfAny() {
+  try {
+    const hm = (location.hash || '').match(/[#&]pack=([^&#]+)/);
+    if (!hm) return false;
+    const pack = parseSyncPackString(decodeURIComponent(hm[1]));
+    const c = getSyncCfg();
+    saveSyncCfg(Object.assign({}, c, { token: pack.token, owner: pack.owner, repo: pack.repo, branch: pack.branch || 'main', pagesUrl: pack.pagesUrl || c.pagesUrl || '', autoSync: true, lastSha: '' }));
+    if (window.__FRESH_DEMO_DB__) window.__USE_REMOTE_ON_FIRST_PULL__ = true;
+    history.replaceState(null, document.title, location.pathname + location.search);
+    if (typeof locked !== 'undefined' && !locked && document.getElementById('work-area')) {
+      toast('已识别书库配置，正在连接私有书库…', 'ok');
+      importSyncPackText(b64EncodeUtf8(JSON.stringify(pack))).then(ok => { if (ok) toast('已连接并拉取电脑端书稿！', 'ok'); });
+    } else {
+      setTimeout(() => { try { toast('已从链接识别私有书库配置，输入口令解锁后自动拉取书稿', 'ok'); } catch (e) {} }, 600);
+    }
+    return true;
+  } catch (e) { if (window.__JH_ERRORS__) window.__JH_ERRORS__.push('hashPack:' + e.message); return false; }
+}
+async function importSyncPackText(txt) {
+  const pack = parseSyncPackString(txt);
+  const c = getSyncCfg();
+  let isFreshDemo = false;
+  try { isFreshDemo = window.__FRESH_DEMO_DB__ || localStorage.getItem('jh_fresh_demo') === '1'; } catch (e) { isFreshDemo = !!window.__FRESH_DEMO_DB__; }
+  saveSyncCfg(Object.assign({}, c, { token: pack.token, owner: pack.owner, repo: pack.repo, branch: pack.branch || 'main', pagesUrl: pack.pagesUrl || c.pagesUrl || '', autoSync: true, lastSha: '' }));
+  window.__USE_REMOTE_ON_FIRST_PULL__ = !!isFreshDemo;
+  const ok = await performCloudSync('import_pack', true);
+  if (ok) {
+    if (typeof flushIDBNow === 'function') await flushIDBNow();
+    if (typeof refreshAfterExternalSync === 'function') refreshAfterExternalSync();
+    if (typeof renderSyncBanner === 'function') renderSyncBanner();
+  }
+  return ok;
+}
+function renderSyncBanner() {
+  const box = document.getElementById('sync-banner'); if (!box) return;
+  let hide = false;
+  try { hide = sessionStorage.getItem('jh_hide_cb') === '1'; } catch (e) {}
+  if (isLocalServerMode() || syncConfigured() || hide || locked) { box.innerHTML = ''; return; }
+  box.innerHTML = `<div class="sync-banner">
+    <div style="margin-bottom:8px"><b>当前是本机示例书库，还没连上你电脑的书稿</b><br>连上后两边实时同步；粘贴配置串或整条一键链接都能连。</div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap">
+      <button class="tool-btn primary" id="sb-connect">粘贴配置串连接</button>
+      <button class="tool-btn" id="sb-hide">知道了</button>
+    </div>
+  </div>`;
+  box.querySelector('#sb-connect').onclick = openConnectPackModal;
+  box.querySelector('#sb-hide').onclick = () => { try { sessionStorage.setItem('jh_hide_cb', '1'); } catch (e) {} box.innerHTML = ''; };
+}
+function openConnectPackModal() {
+  showModal({
+    title: '连接你的私有书库',
+    body: `<p style="margin:0 0 8px;font-size:13px;line-height:1.7">把电脑端「安全与云同步」里的<b>配置串</b>或<b>一键直达链接</b>粘贴到下面（整段链接也可以直接粘贴）：</p>
+      <textarea class="textarea" id="cb-in" placeholder="粘贴 eyJ... 开头的配置串，或 https://...#pack=... 整条链接" style="min-height:96px"></textarea>`,
+    buttons: [
+      { text: '取消' },
+      { text: '连接并拉取电脑书稿', primary: true, keepOpen: true, onClick: async body => {
+        const txt = body.querySelector('#cb-in').value.trim();
+        if (!txt) { toast('请先粘贴配置串或链接', 'err'); return false; }
+        const b = body.parentElement.querySelector('.modal-f .primary'); b.disabled = true; b.textContent = '正在连接…';
+        const ok = await importSyncPackText(txt);
+        b.disabled = false; b.textContent = '连接并拉取电脑书稿';
+        if (ok) { closeModal(); toast('已连接私有书库！下次打开请用电脑上的口令解锁', 'ok'); }
+        return false;
+      } }
+    ]
+  });
 }
 
 
@@ -1895,7 +1999,7 @@ function renderLockScreen(errMsg) {
     ${enabled ? `<input type="password" id="lock-pwd" placeholder="请输入访问口令" autocomplete="current-password" value="">
       <div class="lock-err">${esc(errMsg || '')}</div>
       <button class="tool-btn primary" id="lock-submit" style="width:100%;padding:11px;font-size:15px;border-radius:10px">解锁工作台</button>
-      <div class="lock-err" style="color:#7c7266;font-size:12px;margin-top:14px;line-height:1.7">首次打开初始口令：jh202688<br>进入后可在「安全与云同步」里修改</div>`
+      <div class="lock-err" style="color:#7c7266;font-size:12px;margin-top:14px;line-height:1.7">首次使用初始口令：jh202688<br>如果已在电脑上改过口令，请使用你改过的新口令<br>（在「安全与云同步」里可随时修改）</div>`
       : `<div style="margin:20px 0"><button class="tool-btn primary" id="lock-open-btn" style="width:100%;padding:11px;font-size:15px">进入工作台</button></div>`}
   </div>`;
   const inp = document.getElementById('lock-pwd');
@@ -2073,6 +2177,7 @@ function renderShell() {
         <main class="center">
           <div class="tabs-bar" id="tabs-bar"></div>
           <div class="toolbar" id="toolbar"></div>
+          <div id="sync-banner"></div>
           <div class="work-area" id="work-area"></div>
         </main>
         <aside class="rightbar" id="rightbar"></aside>
@@ -2916,6 +3021,7 @@ function renderAll() {
   renderWorkArea();
   renderRightbar();
   renderStatusbar();
+  if (typeof renderSyncBanner === 'function') renderSyncBanner();
   document.body.classList.toggle('focus-mode', !!ui.focusMode);
 }
 function refreshAfterExternalSync() {
@@ -3743,9 +3849,12 @@ function renderSyncPage(area) {
         <p style="margin:0 0 6px">① 微信电脑版把下面的<b>网页版地址</b>发到「文件传输助手」，iPhone 上点开复制到 <b>Safari</b> 打开（不要用微信内置浏览器写长文）。</p>
         <div class="row mb12" style="margin-top:4px"><input class="input" id="pg-url" readonly value="${esc(cfg.pagesUrl || '')}" placeholder="点上方一键配置后自动生成手机网页版地址" style="flex:1;font-size:13px">${cfg.pagesUrl ? '<button class="tool-btn" id="pg-open" style="font-size:12px">电脑浏览器打开测试</button>' : ''}<button class="tool-btn" id="pg-copy" style="font-size:12px">复制地址</button></div>
         <p style="margin:0 0 6px">② 在手机上点 Safari 分享按钮「添加到主屏幕」，桌面就会出现「俊晗小说」图标，图标是「俊」字，<b>没有右下角豆包标识</b>。</p>
-        <p style="margin:0 0 6px">③ 第一次在手机打开时：先输入工作台的<b>访问口令</b>解锁（默认 <code>jh202688</code>，改过就是新口令），然后进入「安全与同步」粘贴下面的<b>专属配置串</b>点「导入配置串」，书稿和私有仓库连接就一次性配好了。</p>
-        <div class="row mb8"><button class="tool-btn" id="pk-gen" ${cfg.token ? '' : 'disabled'}>生成/刷新 iPhone 配置串</button><button class="tool-btn" id="pk-copy" style="display:none">复制配置串（发到微信文件传输助手）</button></div>
-        <textarea class="textarea" id="pk-out" readonly placeholder="点击上方生成配置串。配置串只包含同步地址与 Token，不含口令，请勿发给不信任的人。" style="font-size:11px;min-height:60px"></textarea>
+        <p style="margin:0 0 6px">③ <b>最省事方法（推荐）</b>：直接复制下面的<b>一键直达链接</b>，用微信电脑版发到「文件传输助手」，iPhone 长按链接复制 → 到 Safari 地址栏粘贴打开（或用 Safari 直接点开），输入你的<b>新口令</b>解锁后就会自动连上书库、拉取电脑上的全部书稿（本机示例书会自动替换掉，不会重复）。</p>
+        <div class="row mb12"><input class="input" id="pk-link-out" readonly value="${cfg.token ? esc(makeSyncMagicLink(cfg.pagesUrl || ('https://' + cfg.owner + '.github.io/junhan-novel-pages/'), makeSyncPackString(cfg.owner, cfg.repo, cfg.branch, cfg.pagesUrl, cfg.token))) : ''}" placeholder="点下方按钮生成一键直达链接" style="flex:1;font-size:12px"><button class="tool-btn primary" id="pk-copylink" ${cfg.token ? '' : 'disabled'}>复制一键直达链接</button></div>
+        <details><summary class="muted" style="cursor:pointer">也可以手动复制配置串（粘贴到手机「安全与云同步」里）</summary>
+          <div class="row mb8" style="margin-top:6px"><button class="tool-btn" id="pk-gen" ${cfg.token ? '' : 'disabled'}>生成/刷新配置串</button><button class="tool-btn" id="pk-copy" style="display:${cfg.token ? 'inline-block' : 'none'}">复制配置串</button></div>
+          <textarea class="textarea" id="pk-out" readonly placeholder="点击上方生成配置串。配置串只包含同步地址与 Token，不含口令，请勿发给不信任的人。" style="font-size:11px;min-height:60px">${cfg.token ? esc(makeSyncPackString(cfg.owner, cfg.repo, cfg.branch, cfg.pagesUrl, cfg.token)) : ''}</textarea>
+        </details>
       </div>
     </div>
 
@@ -3791,6 +3900,7 @@ function renderSyncPage(area) {
       renderWorkArea();
       // 保留生成的配置串（renderWorkArea 重绘后补填）
       const pkAfter = document.querySelector('#pk-out'); if (pkAfter) { pkAfter.value = packStr; const cpb = document.querySelector('#pk-copy'); if (cpb) cpb.style.display = 'inline-block'; }
+      const plAfter = document.querySelector('#pk-link-out'); if (plAfter) plAfter.value = makeSyncMagicLink(res.pagesUrl, packStr);
     } catch (e) {
       logFn('配置失败：' + (e.message || e));
       if (e.status === 401) logFn('提示：401 表示 Token 无效，请确认复制完整且未过期。');
@@ -3807,20 +3917,17 @@ function renderSyncPage(area) {
     const c = getSyncCfg(); if (!c.token) { toast('请先填写或保存 Token', 'err'); return; }
     const s = makeSyncPackString(c.owner, c.repo, c.branch, c.pagesUrl, c.token);
     area.querySelector('#pk-out').value = s; area.querySelector('#pk-copy').style.display = 'inline-block';
+    const lkInp = area.querySelector('#pk-link-out'); if (lkInp) lkInp.value = makeSyncMagicLink(c.pagesUrl, s);
     copyToClipboard(s);
   };
   const pkCopyBtn = area.querySelector('#pk-copy'); if (pkCopyBtn) pkCopyBtn.onclick = () => copyToClipboard(area.querySelector('#pk-out').value);
+  const pkCopyLink = area.querySelector('#pk-copylink'); if (pkCopyLink) pkCopyLink.onclick = () => { const v = area.querySelector('#pk-link-out').value.trim(); if (v) copyToClipboard(v); else toast('请先生成链接', 'err'); };
   area.querySelector('#pk-import-btn').onclick = async () => {
     const txt = area.querySelector('#pk-import-in').value.trim();
     try {
-      const pack = parseSyncPackString(txt);
-      const c = getSyncCfg();
-      saveSyncCfg(Object.assign(c, { token: pack.token, owner: pack.owner, repo: pack.repo, branch: pack.branch || 'main', pagesUrl: pack.pagesUrl || c.pagesUrl || '', autoSync: true }));
-      const ok = await performCloudSync('import_pack', true);
-      if (ok) {
-        if (activeBook()) ensureFirstChapterOpen();
-        initDefaultTabsIfEmpty(); renderAll(); toast('已连接私有云书库并拉取书稿！以后会自动同步', 'ok');
-      } else toast('配置串已保存，但拉取时网络异常，可稍后再点「立即手动同步一次」', 'err');
+      const ok = await importSyncPackText(txt);
+      if (ok) toast('已连接私有云书库并拉取书稿！以后会自动同步', 'ok');
+      else toast('配置串已保存，但拉取时网络异常，可稍后再点「立即手动同步一次」', 'err');
     } catch (e) { toast('导入失败：' + e.message, 'err'); }
   };
 }
@@ -4092,6 +4199,10 @@ async function boot() {
   if (!loaded && !isLocalServerMode()) { try { loaded = await idbGet('db'); } catch (e) { loaded = null; } }
   if (loaded && (!Array.isArray(loaded.books) || !loaded.books.length)) loaded = null;
   db = loaded ? normalizeDB(loaded) : buildSeedDB();
+  if (!loaded && !isLocalServerMode()) { try { window.__FRESH_DEMO_DB__ = true; localStorage.setItem('jh_fresh_demo', '1'); } catch (e) {} }
+  // 支持一键直达链接 #pack=...：自动保存书库连接信息并从地址栏抹去，不发给服务器
+  applyHashPackIfAny();
+  window.addEventListener('hashchange', () => applyHashPackIfAny());
   touchMetaIfEmpty();
   if (!fromDisk && isLocalServerMode()) { await flushDiskSave(); }
   if (!loaded) { await flushIDBNow(); }
