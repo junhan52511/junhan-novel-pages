@@ -1531,7 +1531,33 @@ function parseSyncPackString(str) {
   return obj;
 }
 let __lastAppliedHashPack = '';
+let __lastDynManifestUrl = '';
+function refreshDynamicManifest() {
+  try {
+    const link = document.querySelector('link[rel="manifest"]');
+    if (!link || typeof Blob === 'undefined' || !URL || !URL.createObjectURL) return;
+    const cfg = getSyncCfg();
+    const hashPack = (location.hash || '').match(/[#&]pack=([^&#]+)/);
+    let startUrl = location.origin + location.pathname;
+    if (hashPack && hashPack[1]) {
+      startUrl += '#pack=' + hashPack[1];
+    } else if (cfg && cfg.token) {
+      const pagesUrl = cfg.pagesUrl || (location.origin + location.pathname);
+      const packObj = { v: 1, owner: cfg.owner || 'junhan52511', repo: cfg.repo || 'junhan-novel-data', branch: cfg.branch || 'main', pagesUrl: pagesUrl, token: cfg.token };
+      const b64 = btoa(unescape(encodeURIComponent(JSON.stringify(packObj)))).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/g, '');
+      startUrl += '#pack=' + b64;
+    } else {
+      return;
+    }
+    const base = { name: '俊晗小说工作台', short_name: '俊晗小说', description: '俊晗小说工作台 · 个人本地创作与多端同步工作台', start_url: startUrl, scope: './', display: 'standalone', background_color: '#f4ebd8', theme_color: '#f4ebd8', icons: [{ src: 'icon-192.png', sizes: '192x192', type: 'image/png' }, { src: 'icon-512.png', sizes: '512x512', type: 'image/png' }] };
+    const blobUrl = URL.createObjectURL(new Blob([JSON.stringify(base)], { type: 'application/manifest+json' }));
+    link.setAttribute('href', blobUrl);
+    if (__lastDynManifestUrl) { try { URL.revokeObjectURL(__lastDynManifestUrl); } catch (e) {} }
+    __lastDynManifestUrl = blobUrl;
+  } catch (e) {}
+}
 function applyHashPackIfAny() {
+  try { setTimeout(refreshDynamicManifest, 300); } catch (e) {}
   try {
     const hashStr = location.hash || '';
     const hm = hashStr.match(/[#&]pack=([^&#]+)/);
@@ -5968,3 +5994,6 @@ boot();
 </script>
 </body>
 </html>
+<script>
+if (typeof refreshDynamicManifest === "function") { refreshDynamicManifest(); setTimeout(refreshDynamicManifest, 1500); window.addEventListener("focus", refreshDynamicManifest); document.addEventListener("visibilitychange", function(){ if (document.visibilityState === "visible") refreshDynamicManifest(); }); }
+</script>
