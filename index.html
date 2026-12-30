@@ -454,7 +454,7 @@ function mergeDB(local, remote) {
   out.settings = Object.assign({}, DEFAULT_THEME_SETTINGS, JSON.parse(JSON.stringify(pref)));
   out.settings.lock = JSON.parse(JSON.stringify((ru >= lu ? b : a).settings.lock));
   if (!out.settings.aiKeyEnc) out.settings.aiKeyEnc = a.settings.aiKeyEnc || b.settings.aiKeyEnc || '';
-  out.meta = { updatedAt: Math.max(a.meta.updatedAt || 0, b.meta.updatedAt || 0, now()) };
+  out.meta = { updatedAt: Math.max(a.meta.updatedAt || 0, b.meta.updatedAt || 0) };
   return out;
 }
 
@@ -1176,7 +1176,7 @@ async function ghFetch(pathname, opts, cfgOverride) {
   const cfg = cfgOverride || getSyncCfg();
   if (!cfg.token) throw new Error('未填写 GitHub 访问令牌 (Token)');
   const controller = new AbortController();
-  const to = setTimeout(() => controller.abort(), (opts && opts.timeout) || 30000);
+  const to = setTimeout(() => controller.abort(), (opts && opts.timeout) || 45000);
   try {
     const headers = { 'Authorization': 'Bearer ' + cfg.token, 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
     let body;
@@ -1219,71 +1219,114 @@ async function writeRemoteDb(dataObj, sha, cfgOverride) {
   const cfg = cfgOverride || getSyncCfg();
   const body = { message: 'sync: 俊晗小说工作台自动同步书稿 ' + new Date().toISOString().slice(11, 19), content: b64EncodeUtf8(JSON.stringify(dataObj)), branch: cfg.branch || 'main' };
   if (sha) body.sha = sha;
-  const r = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/db.json`, { method: 'PUT', json: body, timeout: 60000 }, cfg);
+  const r = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/db.json`, { method: 'PUT', json: body, timeout: 120000 }, cfg);
   return r.content.sha;
+}
+
+let syncFirstDirtyAt = 0, syncMaxWaitTimer = null, syncFocusTimer = null;
+
+// 合并替换 db 前，先把输入框里刚敲、防抖计时器还没跑到的最新文字并回目标对象，绝不吞字
+function preserveLiveEditorInto(targetDb) {
+  let kept = false;
+  try {
+    const ta = document.getElementById('ch-content-inp');
+    if (!ta || !ta.dataset || !ta.dataset.chid) return false;
+    const liveVal = ta.value;
+    const ch = (targetDb.chapters || []).find(c => c.id === ta.dataset.chid && !c.deleted);
+    if (ch && ch.content !== liveVal) {
+      ch.content = liveVal;
+      ch.updatedAt = now();
+      targetDb.meta = targetDb.meta || {};
+      targetDb.meta.updatedAt = Math.max(targetDb.meta.updatedAt || 0, now());
+      kept = true;
+    }
+    const ti = document.getElementById('ch-title-inp');
+    if (ti && ch && ti.value && ch.title !== ti.value) { ch.title = ti.value; ch.updatedAt = now(); kept = true; }
+  } catch (e) {}
+  return kept;
 }
 
 async function performCloudSync(reason, manual) {
   if (!syncConfigured()) { setSyncStatusText('未开启云同步 · 本地已自动保存'); return false; }
   if (syncInFlight) { syncDirty = true; return false; }
   syncInFlight = true;
-  setSyncStatusText('正在同步书稿…');
+  syncFirstDirtyAt = 0;
+  clearTimeout(syncTimer); syncTimer = null;
+  clearTimeout(syncMaxWaitTimer); syncMaxWaitTimer = null;
+  let lastErr = null;
   try {
-    for (let attempt = 0; attempt < 4; attempt++) {
-      if (typeof captureEditorToDB === 'function') captureEditorToDB();
-      const cfg = getSyncCfg();
-      const remote = await readRemoteDb(cfg);
-      const useRemoteOnly = !!window.__USE_REMOTE_ON_FIRST_PULL__ && remote.exists;
-      const merged = remote.exists ? (useRemoteOnly ? normalizeDB(JSON.parse(JSON.stringify(remote.data))) : mergeDB(db, remote.data)) : normalizeDB(JSON.parse(JSON.stringify(db)));
-      if (useRemoteOnly) {
-        window.__USE_REMOTE_ON_FIRST_PULL__ = false;
-        try { localStorage.setItem('jh_fresh_demo', '0'); } catch (e) {}
-        window.__RESET_UI_AFTER_MERGE__ = true;
-      }
-      // 若远端合并结果与本地有差异或本地有新改动，则推回云端
-      const needPush = !remote.exists || JSON.stringify(merged) !== JSON.stringify(remote.data) || syncDirty || reason === 'force';
-      if (needPush) {
-        try {
+    for (let netTry = 0; netTry < 4; netTry++) {
+      try {
+        if (typeof captureEditorToDB === 'function') captureEditorToDB();
+        const cfg = getSyncCfg();
+        if (netTry === 0) setSyncStatusText('正在同步书稿…');
+        else setSyncStatusText('网络波动，正在第 ' + (netTry + 1) + ' 次自动重试…');
+
+        const remote = await readRemoteDb(cfg);
+        const useRemoteOnly = !!window.__USE_REMOTE_ON_FIRST_PULL__ && remote.exists;
+        const merged = remote.exists ? (useRemoteOnly ? normalizeDB(JSON.parse(JSON.stringify(remote.data))) : mergeDB(db, remote.data)) : normalizeDB(JSON.parse(JSON.stringify(db)));
+        if (useRemoteOnly) {
+          window.__USE_REMOTE_ON_FIRST_PULL__ = false;
+          try { localStorage.setItem('jh_fresh_demo', '0'); } catch (e) {}
+          window.__RESET_UI_AFTER_MERGE__ = true;
+        }
+        // 只有远端与本地确有内容差异、或本地有未推送改动时才上传（不再因 meta 时间戳空推）
+        const needPush = !remote.exists || syncDirty || reason === 'force' || reason === 'manual' || JSON.stringify(merged) !== JSON.stringify(remote.data);
+        if (needPush) {
+          merged.meta = merged.meta || {};
+          merged.meta.updatedAt = Math.max(merged.meta.updatedAt || 0, now());
           const newSha = await writeRemoteDb(merged, remote.sha, cfg);
-          db = merged; touchMeta();
+          // 上传过程中若用户又敲了字，并回本地并标脏，finally 会紧接着补推一次
+          const keptLive = preserveLiveEditorInto(merged);
+          db = merged;
           await flushIDBNow();
           scheduleDiskSave();
           cfg.lastSha = newSha; cfg.lastSyncAt = now(); saveSyncCfg(cfg);
-          syncDirty = false;
-          setSyncStatusText('云端已同步 ' + fmtClock(cfg.lastSyncAt));
+          syncDirty = keptLive;
+          setSyncStatusText(keptLive ? ('已同步，刚输入的新字随后自动补传 ' + fmtClock(cfg.lastSyncAt)) : ('云端已同步 ' + fmtClock(cfg.lastSyncAt)));
           resetUiAfterRemoteReplace();
           if (typeof refreshAfterExternalSync === 'function') refreshAfterExternalSync();
           if (typeof renderSyncBanner === 'function') renderSyncBanner();
           return true;
-        } catch (err) {
-          if ((err.status === 409 || err.status === 422) && attempt < 3) { await new Promise(r => setTimeout(r, 800 + attempt * 700)); continue; }
-          throw err;
+        } else {
+          const keptLive = preserveLiveEditorInto(merged);
+          db = merged;
+          await flushIDBNow();
+          scheduleDiskSave();
+          cfg.lastSyncAt = now(); saveSyncCfg(cfg);
+          syncDirty = keptLive;
+          setSyncStatusText(keptLive ? '已合并远端改动，正在补传新字…' : ('云端已是最新 ' + fmtClock(cfg.lastSyncAt)));
+          resetUiAfterRemoteReplace();
+          if (useRemoteOnly && typeof refreshAfterExternalSync === 'function') refreshAfterExternalSync();
+          else if (typeof refreshAfterExternalSync === 'function' && !keptLive) refreshAfterExternalSync();
+          if (typeof renderSyncBanner === 'function') renderSyncBanner();
+          return true;
         }
-      } else {
-        db = merged;
-        await flushIDBNow();
-        cfg.lastSyncAt = now(); saveSyncCfg(cfg);
-        setSyncStatusText('云端已是最新 ' + fmtClock(cfg.lastSyncAt));
-        resetUiAfterRemoteReplace();
-        if (useRemoteOnly && typeof refreshAfterExternalSync === 'function') refreshAfterExternalSync();
-        if (typeof renderSyncBanner === 'function') renderSyncBanner();
-        return true;
+      } catch (err) {
+        lastErr = err;
+        // 401/403/404 属于配置或权限问题，重试无意义，直接跳出
+        if (err && (err.status === 401 || err.status === 403 || err.status === 404)) break;
+        if (netTry < 3) {
+          const waitMs = (err && (err.status === 409 || err.status === 422)) ? (900 + netTry * 1200) : (1500 * Math.pow(2, netTry));
+          await new Promise(r => setTimeout(r, waitMs));
+          continue;
+        }
       }
     }
-    return false;
-  } catch (e) {
-    let msg = e.message || String(e);
-    if (e.name === 'AbortError') msg = '网络超时，稍后自动重试';
-    if (e.status === 401) msg = 'Token 无效或已过期，请到安全与同步检查';
-    if (e.status === 404) msg = '找不到私有数据仓库，请重新点一键配置';
-    setSyncStatusText('同步失败：' + msg);
+    // 自动重试耗尽，落入下方失败状态（短间隔 15 秒后再次自动重试，不再死等 2 分钟）
+    let msg = (lastErr && lastErr.message) ? lastErr.message : String(lastErr || '网络异常');
+    if (lastErr && lastErr.name === 'AbortError') msg = '网络超时';
+    if (lastErr && lastErr.status === 401) msg = 'Token 无效或已过期，请到安全与同步检查';
+    if (lastErr && lastErr.status === 404) msg = '找不到私有数据仓库，请重新点一键配置';
+    const hardCfgErr = lastErr && (lastErr.status === 401 || lastErr.status === 404);
+    setSyncStatusText(hardCfgErr ? ('同步失败：' + msg) : ('网络波动未连上 GitHub，15 秒后自动再试（本地已保存）'));
     if (manual) toast('云同步失败：' + msg, 'err');
     clearTimeout(syncRetryTimer);
-    syncRetryTimer = setTimeout(() => performCloudSync('retry', false), 120000);
+    syncRetryTimer = setTimeout(() => performCloudSync('retry', false), hardCfgErr ? 120000 : 15000);
     return false;
   } finally {
     syncInFlight = false;
-    if (syncDirty && syncConfigured()) { syncDirty = false; scheduleCloudSync('queued'); }
+    if (syncDirty && syncConfigured()) scheduleCloudSync('queued');
   }
 }
 
@@ -1291,16 +1334,43 @@ function scheduleCloudSync(reason) {
   syncDirty = true;
   if (!syncConfigured()) { setSyncStatusText('本地已保存 · 未开启云同步'); return; }
   if (!getSyncCfg().autoSync && reason !== 'manual') return;
+  clearTimeout(syncRetryTimer);
+  const t = Date.now();
+  if (!syncFirstDirtyAt) syncFirstDirtyAt = t;
+  // 停笔 1.8 秒即推；若一直连续打字不停，最多攒 6 秒也强制推一次
   clearTimeout(syncTimer);
-  syncTimer = setTimeout(() => performCloudSync('auto', false), 10000);
+  syncTimer = setTimeout(() => {
+    clearTimeout(syncMaxWaitTimer); syncMaxWaitTimer = null;
+    performCloudSync('auto', false);
+  }, 1800);
+  if (!syncMaxWaitTimer) {
+    syncMaxWaitTimer = setTimeout(() => {
+      clearTimeout(syncTimer); syncTimer = null; syncMaxWaitTimer = null;
+      performCloudSync('auto', false);
+    }, Math.max(1000, 6000 - (t - syncFirstDirtyAt)));
+  }
 }
 function startSyncPolling() {
   clearInterval(syncPullTimer);
+  if (!window.__syncFocusListenersBound__) {
+    window.__syncFocusListenersBound__ = true;
+    const kickPull = () => {
+      clearTimeout(syncFocusTimer);
+      syncFocusTimer = setTimeout(() => { if (!syncInFlight && syncConfigured()) performCloudSync('focus', false); }, 500);
+    };
+    window.addEventListener('focus', kickPull);
+    document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') kickPull(); });
+  }
+  // 可见时每 8 秒拉一次对端改动；窗口最小化/切后台时每 24 秒拉一次（保持手机改动也能及时到）
+  let tickCount = 0;
   syncPullTimer = setInterval(() => {
-    if (document.visibilityState !== 'visible') return;
     if (!syncConfigured()) return;
+    tickCount++;
+    const isVisible = document.visibilityState === 'visible';
+    if (!isVisible && tickCount % 3 !== 0) return;
+    if (syncDirty) return; // 本地有未推送改动时优先走自动推送，不做空拉
     performCloudSync('poll', false);
-  }, 45000);
+  }, 8000);
 }
 
 async function ensureRepoExists(owner, repo, isPrivate, cfgOverride) {
@@ -4011,7 +4081,7 @@ function renderWorkArea() {
       const sst = document.getElementById('save-state-txt'); if (sst) sst.textContent = saveStateText;
       const ss2 = document.getElementById('st-save-state'); if (ss2) ss2.textContent = saveStateText;
       clearTimeout(inputTimer);
-      inputTimer = setTimeout(() => { captureEditorToDB(); saveStateText = '已自动保存 ' + fmtClock(now()); updateEditorStatsDom(); renderBookSelect(); persistDebounced(); }, 900);
+      inputTimer = setTimeout(() => { captureEditorToDB(); saveStateText = '已自动保存 ' + fmtClock(now()); updateEditorStatsDom(); renderBookSelect(); persistDebounced(); }, 600);
     };
     ta.addEventListener('input', onContentInput);
     ta.addEventListener('mouseup', updateSelText); ta.addEventListener('keyup', updateSelText); ta.addEventListener('select', updateSelText);
