@@ -1203,31 +1203,44 @@ function getSyncCfg() {
 function saveSyncCfg(c) { try { localStorage.setItem(SYNC_LS_KEY, JSON.stringify(c)); } catch (e) {} }
 function syncConfigured() { const c = getSyncCfg(); return !!(c.token && c.owner && c.repo); }
 
+function syncBadgeEnsureCreated() {
+  if (typeof window.innerWidth !== 'number' || window.innerWidth > 900) return null;
+  let b = document.getElementById('sync-mobile-badge');
+  if (!b && document.body) {
+    b = document.createElement('div');
+    b.id = 'sync-mobile-badge';
+    b.style.cssText = 'position:fixed;right:8px;bottom:calc(80px + env(safe-area-inset-bottom, 0px));z-index:2000;font-size:11px;line-height:1.4;padding:4px 9px;border-radius:8px;background:rgba(255,252,245,.97);border:1px solid #cbbfa6;box-shadow:0 2px 8px rgba(0,0,0,.12);pointer-events:none;max-width:78vw;color:#5c5142;';
+    document.body.appendChild(b);
+  }
+  return b;
+}
 function setSyncStatusText(txt) {
   window._syncStatusMsg = txt;
   const el = document.getElementById('sync-status-txt');
   if (el) el.textContent = txt;
   try {
-    if (typeof window.innerWidth === 'number' && window.innerWidth <= 767) {
-      let b = document.getElementById('sync-mobile-badge');
-      if (!b) {
-        b = document.createElement('div');
-        b.id = 'sync-mobile-badge';
-        b.style.cssText = 'position:fixed;right:10px;bottom:76px;z-index:600;font-size:11px;line-height:1.4;padding:4px 9px;border-radius:8px;background:rgba(255,252,245,.96);border:1px solid #d8cdb8;box-shadow:0 2px 8px rgba(0,0,0,.08);pointer-events:none;max-width:76vw;';
-        document.body.appendChild(b);
-      }
-      clearTimeout(window.__syncBadgeHideTimer);
+    const b = syncBadgeEnsureCreated();
+    if (b) {
+      b.style.display = 'block';
       if (txt.indexOf('云端已同步') !== -1 || txt.indexOf('云端已是最新') !== -1) {
-        b.style.color = '#2f6b3a'; b.style.display = 'block'; b.textContent = txt;
-        window.__syncBadgeHideTimer = setTimeout(() => { if (b) b.style.display = 'none'; }, 5000);
+        b.style.color = '#236b2e'; b.style.borderColor = '#8ec492'; b.textContent = '● ' + txt;
       } else if (txt.indexOf('正在') !== -1) {
-        b.style.color = '#7a4b22'; b.style.display = 'block'; b.textContent = txt;
+        b.style.color = '#8a4b12'; b.style.borderColor = '#e0b184'; b.textContent = '● ' + txt;
+      } else if (txt.indexOf('失败') !== -1 || txt.indexOf('波动') !== -1 || txt.indexOf('未连') !== -1 || txt.indexOf('无效') !== -1) {
+        b.style.color = '#a8322a'; b.style.borderColor = '#e3a39e'; b.textContent = '● ' + txt;
       } else {
-        b.style.color = '#a8322a'; b.style.display = 'block'; b.textContent = txt;
+        b.style.color = '#5c5142'; b.textContent = '● ' + (txt || '本地已保存');
       }
     }
   } catch (e) {}
 }
+try {
+  window.addEventListener('DOMContentLoaded', function () {
+    const b = syncBadgeEnsureCreated();
+    if (b) { b.style.display = 'block'; b.textContent = '● ' + (window._syncStatusMsg || '本地已保存 · 同步监测就绪'); }
+  });
+  window.addEventListener('resize', function () { const b = document.getElementById('sync-mobile-badge'); if (b && window.innerWidth <= 900) b.style.display = 'block'; });
+} catch (e) {}
 
 async function ghFetch(pathname, opts, cfgOverride) {
   const cfg = cfgOverride || getSyncCfg();
