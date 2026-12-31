@@ -439,23 +439,95 @@ function normalizeDB(d) {
   return d;
 }
 
+function dbFingerprint(obj) {
+  try {
+    const s = syncContentKey(obj);
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return (h >>> 0).toString(36) + '.' + s.length;
+  } catch (e) { return 'err.' + Date.now(); }
+}
+function tombKey(col, id) { return col + ':' + id; }
+// 本机已删除的实体本身就是墓碑：合并前把它们登记进 tombstones，供后续压制远端的"活"旧副本
+function harvestTombstones(d) {
+  const t = (d.tombstones && typeof d.tombstones === 'object') ? d.tombstones : (d.tombstones = {});
+  for (const col of COLLECTIONS) {
+    for (const it of (d[col] || [])) {
+      if (!it || !it.id || !it.deleted) continue;
+      const k = tombKey(col, it.id);
+      const ts = it.updatedAt || it.time || 0;
+      if (!t[k] || ts > t[k]) t[k] = ts;
+    }
+  }
+  return t;
+}
+function pruneTombstones(d, maxAgeDays) {
+  const t = d.tombstones || {};
+  const cut = now() - (maxAgeDays || 90) * 86400000;
+  for (const k of Object.keys(t)) if ((t[k] || 0) < cut) delete t[k];
+  return t;
+}
+// 同名书幽灵压制：同一书名出现多本、且较旧那本在本机根本没有记录时，判定为历史副本（旧的整库覆盖留下的残影），
+// 标为已删除并写入墓碑，而不是当成新书并进来。本机也存在的同名书一律不动（可能是用户自建的两本同名书）。
+function demoteGhostBooks(out, localBookIds) {
+  const byTitle = new Map();
+  for (const b of (out.books || [])) {
+    if (!b || !b.id) continue;
+    const t = String(b.title || '').trim();
+    if (!t) continue;
+    if (!byTitle.has(t)) byTitle.set(t, []);
+    byTitle.get(t).push(b);
+  }
+  const ts = now();
+  let demoted = 0;
+  const kill = (b) => {
+    b.deleted = true; b.updatedAt = ts;
+    out.tombstones[tombKey('books', b.id)] = ts;
+    demoted++;
+  };
+  for (const list of byTitle.values()) {
+    if (list.length < 2) continue;
+    const localInGroup = list.filter(b => localBookIds.has(b.id));
+    const allLocalDeleted = localInGroup.length > 0 && localInGroup.every(b => b.deleted);
+    // 情形一：本机同名的书已经全被删掉，远端却还躺着一本本机没有的活书 → 它是旧副本残影，压制
+    if (allLocalDeleted) {
+      for (const b of list) { if (!b.deleted && !localBookIds.has(b.id)) kill(b); }
+    }
+    // 情形二：同名多本同时活着 → 只留最权威的一本（本机存在的优先、章多的优先、时间新的优先）
+    const alive = list.filter(b => !b.deleted);
+    if (alive.length >= 2) {
+      const score = b => ((localBookIds.has(b.id) ? 1e12 : 0) + ((out.chapters || []).filter(c => c.bookId === b.id && !c.deleted).length) * 1e6 + (b.updatedAt || 0));
+      alive.sort((x, y) => score(y) - score(x));
+      for (const b of alive.slice(1)) { if (!localBookIds.has(b.id)) kill(b); }
+    }
+  }
+  return demoted;
+}
 function mergeDB(local, remote) {
   const a = normalizeDB(JSON.parse(JSON.stringify(local || {})));
   const b = normalizeDB(JSON.parse(JSON.stringify(remote || {})));
   const out = a;
+  const tA = harvestTombstones(a);
+  const tB = harvestTombstones(b);
+  const tomb = Object.assign({}, tB);
+  for (const k of Object.keys(tA)) if (!tomb[k] || tA[k] > tomb[k]) tomb[k] = tA[k];
+  const localBookIds = new Set((a.books || []).map(x => x && x.id));
   for (const col of COLLECTIONS) {
     const map = new Map();
     for (const item of a[col]) map.set(item.id, item);
     for (const r of b[col]) {
-      if (!map.has(r.id)) map.set(r.id, r);
-      else {
+      if (!map.has(r.id)) {
+        // 远端有、本机无：若已登记墓碑（本机删过），一律不许复活成"活"记录
+        const tk = tomb[tombKey(col, r.id)];
+        if (tk && !r.deleted && tk >= (r.updatedAt || r.time || 0)) map.set(r.id, Object.assign({}, r, { deleted: true, updatedAt: tk }));
+        else map.set(r.id, r);
+      } else {
         const l = map.get(r.id);
         const lu = l.updatedAt || l.time || 0, ru = r.updatedAt || r.time || 0;
         if (ru > lu) map.set(r.id, r);
       }
     }
-    // 墓碑清理：超过60天的已删除记录可彻底移除，前提远端墓碑也已同步
-    out[col] = Array.from(map.values()).filter(x => !(x.deleted && (now() - (x.updatedAt || 0) > 60 * 86400000)));
+    out[col] = Array.from(map.values());
   }
   // 全书大纲按键合并（每本书最新更新时间）
   for (const k of new Set([...Object.keys(a.outlines), ...Object.keys(b.outlines)])) {
@@ -476,6 +548,9 @@ function mergeDB(local, remote) {
   out.settings.aiSettingsUpdatedAt = Math.max(lai, rai);
   if (!out.settings.aiKeyEnc) out.settings.aiKeyEnc = a.settings.aiKeyEnc || b.settings.aiKeyEnc || '';
   out.snapshots = pruneSnapshotsList(out.snapshots);
+  out.tombstones = tomb;
+  demoteGhostBooks(out, localBookIds);
+  pruneTombstones(out, 90);
   out.meta = { updatedAt: Math.max(a.meta.updatedAt || 0, b.meta.updatedAt || 0) };
   return out;
 }
@@ -1234,7 +1309,7 @@ let syncInFlight = false, syncDirty = false, syncTimer = null, syncPullTimer = n
 function getSyncCfg() {
   try {
     const c = JSON.parse(localStorage.getItem(SYNC_LS_KEY) || '{}');
-    return Object.assign({ provider: 'github', token: '', owner: '', repo: 'junhan-novel-data', pagesRepo: 'junhan-novel-pages', pagesUrl: '', branch: 'main', autoSync: true, lastSha: '', lastSyncAt: 0 }, c);
+    return Object.assign({ provider: 'github', token: '', owner: '', repo: 'junhan-novel-data', pagesRepo: 'junhan-novel-pages', pagesUrl: '', branch: 'main', autoSync: true, lastSha: '', lastKey: '', lastSyncAt: 0 }, c);
   } catch (e) { return { provider: 'github', token: '', owner: '', repo: 'junhan-novel-data', pagesRepo: 'junhan-novel-pages', pagesUrl: '', branch: 'main', autoSync: true }; }
 }
 function saveSyncCfg(c) { try { localStorage.setItem(SYNC_LS_KEY, JSON.stringify(c)); } catch (e) {} }
@@ -1415,7 +1490,9 @@ async function performCloudSync(reason, manual) {
     let firstMeta = await getRemoteMeta(cfg0);
 
     if (firstMeta.exists && !syncDirty && reason !== 'manual' && reason !== 'force' && firstMeta.sha === cfg0.lastSha) {
-      cfg0.lastSyncAt = now(); saveSyncCfg(cfg0);
+      cfg0.lastSyncAt = now();
+      if (!cfg0.lastKey) cfg0.lastKey = dbFingerprint(db); // 老版本升级上来时补一次基线指纹
+      saveSyncCfg(cfg0);
       setSyncStatusText('云端已是最新 ' + fmtClock(cfg0.lastSyncAt));
       syncSucceeded = true;
       return true;
@@ -1427,7 +1504,12 @@ async function performCloudSync(reason, manual) {
         const cfgNow = getSyncCfg();
         const m = attempt === 0 ? firstMeta : await getRemoteMeta(cfgNow);
         let remoteData = null, remoteSha = m.sha, remoteExists = m.exists;
-        const useRemoteOnly = !!window.__USE_REMOTE_ON_FIRST_PULL__ && m.exists;
+        // —— 同步方向闸门 ——
+        // 本机自上次同步后没有任何改动（指纹一致）时，永远只拉不推：任何"打开页面/定时轮询"都不会产生 PUT，
+        // 从物理上消灭"旧副本反推云端"这一类事故。只有本机真的改过，才参与合并与上传。
+        const localFpNow = dbFingerprint(db);
+        const localClean = !syncDirty && (cfgNow.lastKey ? localFpNow === cfgNow.lastKey : (!!cfgNow.lastSha && m.sha === cfgNow.lastSha));
+        const useRemoteOnly = m.exists && (!!window.__USE_REMOTE_ON_FIRST_PULL__ || (localClean && m.sha !== cfgNow.lastSha));
 
         const canSkipDownload = !useRemoteOnly && syncDirty && m.exists && m.sha === cfgNow.lastSha;
         if (m.exists && !canSkipDownload) {
@@ -1438,12 +1520,17 @@ async function performCloudSync(reason, manual) {
 
         const baseDb = JSON.parse(JSON.stringify(db));
         preserveLiveEditorInto(baseDb);
-        const merged = useRemoteOnly
-          ? normalizeDB(JSON.parse(JSON.stringify(remoteData)))
-          : (remoteExists && remoteData ? mergeDB(baseDb, remoteData) : normalizeDB(baseDb));
+        let merged;
+        if (useRemoteOnly) {
+          merged = normalizeDB(JSON.parse(JSON.stringify(remoteData)));
+          // 纯拉取也做一次幽灵压制（只在本机生效、不写回云端），避免把残影书下载到本地
+          demoteGhostBooks(merged, new Set((baseDb.books || []).map(b => b.id)));
+        } else {
+          merged = (remoteExists && remoteData) ? mergeDB(baseDb, remoteData) : normalizeDB(baseDb);
+        }
 
         const contentDiffers = !remoteExists || syncContentKey(merged) !== syncContentKey(remoteData);
-        const needPush = !useRemoteOnly && (!remoteExists || contentDiffers);
+        const needPush = !useRemoteOnly && (reason === 'force' || (!localClean && (!remoteExists || contentDiffers)));
 
         if (useRemoteOnly) {
           window.__USE_REMOTE_ON_FIRST_PULL__ = false;
@@ -1457,7 +1544,7 @@ async function performCloudSync(reason, manual) {
           const newSha = await writeRemoteDb(merged, remoteSha, cfgNow);
           const hadMore = commitMergedDbSafely(merged);
           syncDirty = !!hadMore;
-          cfgNow.lastSha = newSha; cfgNow.lastSyncAt = now(); saveSyncCfg(cfgNow);
+          cfgNow.lastSha = newSha; cfgNow.lastKey = dbFingerprint(merged); cfgNow.lastSyncAt = now(); saveSyncCfg(cfgNow);
           await flushIDBNow();
           scheduleDiskSave();
           if (syncDirty && typeof scheduleCloudSync === 'function') scheduleCloudSync('sync_delta_push');
@@ -1471,7 +1558,7 @@ async function performCloudSync(reason, manual) {
           const keptLive = commitMergedDbSafely(merged);
           await flushIDBNow();
           scheduleDiskSave();
-          cfgNow.lastSha = remoteSha || cfgNow.lastSha; cfgNow.lastSyncAt = now(); saveSyncCfg(cfgNow);
+          cfgNow.lastSha = remoteSha || cfgNow.lastSha; cfgNow.lastKey = dbFingerprint(merged); cfgNow.lastSyncAt = now(); saveSyncCfg(cfgNow);
           syncDirty = !!keptLive;
           if (syncDirty && typeof scheduleCloudSync === 'function') scheduleCloudSync('sync_delta_pull');
           finishUi(syncDirty ? '已合并云端改动，正在补传新字…' : ('云端已同步 ' + fmtClock(cfgNow.lastSyncAt)));
