@@ -3626,6 +3626,12 @@ async function callLLMOnce(messages, useTools, signal, onDelta) {
       body.max_tokens = body.max_tokens > 8192 ? 8192 : (body.max_tokens > 4096 ? 4096 : 2048);
       res = await sendCur();
     }
+    // 免费网关（如魔搭）偶发 429/5xx/550 或连接重置 ECONNRESET：自动退避重试最多 3 次
+    for (let tAttempt = 0; tAttempt < 3 && !res.ok && (res.status === 429 || [500, 502, 503, 504, 520, 522, 524, 550].indexOf(res.status) !== -1 || /ECONNRESET|socket hang up/i.test(errTextOf(res))); tAttempt++) {
+      await new Promise(ok => { const tm = setTimeout(ok, 1500 * (tAttempt + 1)); inner.signal.addEventListener('abort', () => { clearTimeout(tm); ok(); }, { once: true }); });
+      if (inner.signal.aborted) break;
+      res = await sendCur();
+    }
     if (!res.ok) {
       let msg = errTextOf(res).slice(0, 260) || ('HTTP ' + res.status);
       throw new Error(`HTTP ${res.status}：${msg}`);
@@ -6190,7 +6196,7 @@ async function saveAiForm(body) {
   db.settings.aiPriceOut = Number(body.querySelector('#ai-f-pout').value) || 0;
   const newKey = body.querySelector('#ai-f-key').value.trim();
   if (newKey) await saveAiKeyEverywhere(newKey);
-  touchMeta(); await persistNow('ai_cfg'); await flushDiskSave();
+  if (!db.settings.lockMeta) db.settings.lockMeta = {}; db.settings.lockMeta.updatedAt = now(); touchMeta(); await persistNow('ai_cfg'); await flushDiskSave();
 }
 async function testAiConnection(body) {
   const resBox = body.querySelector('#ai-test-result');
@@ -6447,3 +6453,5 @@ boot();
 <script>
 if (typeof refreshDynamicManifest === "function") { refreshDynamicManifest(); setTimeout(refreshDynamicManifest, 1500); window.addEventListener("focus", refreshDynamicManifest); document.addEventListener("visibilitychange", function(){ if (document.visibilityState === "visible") refreshDynamicManifest(); }); }
 </script>
+
+<!-- sk_ai_settings_retry_done -->
