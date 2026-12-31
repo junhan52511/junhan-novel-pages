@@ -669,7 +669,10 @@ function showModal(opts) {
   });
   if (foot.children.length) box.appendChild(foot);
   mask.appendChild(box);
-  mask.onclick = e => { if (e.target === mask && opts.dismissable !== false) closeModal(mask); };
+  mask.dataset.dismissable = opts.dismissable === false ? '0' : '1';
+  let downOnMask = false;
+  mask.onmousedown = e => { downOnMask = (e.target === mask); };
+  mask.onclick = e => { const okClose = downOnMask && e.target === mask; downOnMask = false; if (okClose && opts.dismissable !== false) closeModal(mask); };
   document.body.appendChild(mask);
   modalStack.push(mask);
   if (opts.onMount) opts.onMount(body, mask);
@@ -3749,7 +3752,7 @@ function ensureAiConversation() {
 async function sendAiMessage(rawText, presetMode) {
   const text = String(rawText || '').trim();
   if (!text || ui.aiBusy) return;
-  ui.aiBusy = true; ui.aiStatusText = '正在连接模型…';
+  ui.aiBusy = true; ui.aiStatusText = '正在连接模型…'; ui.aiStickBottom = true;
   const conv = ensureAiConversation();
   const userMsg = { id: uid(), convId: conv.id, role: 'user', content: text, createdAt: now(), updatedAt: now() };
   db.aiMessages.push(userMsg);
@@ -4672,6 +4675,12 @@ function insertTextAtCursor(text) {
 /* ---------- 右侧五大面板 ---------- */
 function renderRightbar() {
   const el = document.getElementById('rightbar'); if (!el) return;
+  const prevAiTa = el.querySelector('#ai-input');
+  const savedAiDraft = prevAiTa ? prevAiTa.value : (ui.aiDraft || '');
+  const savedSelStart = prevAiTa ? prevAiTa.selectionStart : savedAiDraft.length;
+  const savedSelEnd = prevAiTa ? prevAiTa.selectionEnd : savedAiDraft.length;
+  const wasAiFocused = !!(prevAiTa && document.activeElement === prevAiTa);
+  ui.aiDraft = savedAiDraft;
   const tabs = [['ai','🤖 AI'],['outline','📖 大纲'],['stats','⏱ 统计'],['proof','✅ 校对'],['tools','🧰 工具']];
   el.innerHTML = `<div class="right-tabs">${tabs.map(([k, l]) => `<button class="right-tab ${ui.rightTab === k ? 'active' : ''}" data-rt="${k}">${l}</button>`).join('')}</div>
     <div class="right-body" id="right-body"></div>`;
@@ -4682,6 +4691,10 @@ function renderRightbar() {
   else if (ui.rightTab === 'stats') renderStatsPanel(body);
   else if (ui.rightTab === 'proof') renderProofPanel(body);
   else renderToolsPanel(body);
+  if (ui.rightTab === 'ai') {
+    const ta = document.getElementById('ai-input');
+    if (ta) { ta.value = savedAiDraft; try { ta.setSelectionRange(Math.min(savedSelStart, savedAiDraft.length), Math.min(savedSelEnd, savedAiDraft.length)); } catch (e) {} if (wasAiFocused) { try { ta.focus({ preventScroll: true }); } catch (e) { ta.focus(); } } }
+  }
 }
 function renderAiPanel(container) {
   const conv = ui.aiConvId ? db.aiConversations.find(c => c.id === ui.aiConvId) : null;
@@ -4729,7 +4742,7 @@ function renderAiPanel(container) {
       </div>
     </div>
     <div class="ai-input-box">
-      <textarea id="ai-input" rows="3" placeholder="直接吩咐 AI：如「把上面的大纲整理进全书大纲」「把这段细纲拆到第1-5章」「在末尾新增一章并写细纲」…"></textarea>
+      <textarea id="ai-input" rows="3" placeholder="直接吩咐 AI：如「把上面的大纲整理进全书大纲」「把这段细纲拆到第1-5章」「在末尾新增一章并写细纲」…">${esc(ui.aiDraft || '')}</textarea>
       <div class="row-between mt8">
         <span class="muted" style="font-size:11px">Enter 发送 · 写操作先预览</span>
         <div class="row" style="gap:5px">
@@ -4746,11 +4759,12 @@ function renderAiPanel(container) {
     const c = { id: uid(), bookId: b2 ? b2.id : '', title: '新对话 ' + fmtTime(t).slice(11), createdAt: t, updatedAt: t, deleted: false };
     db.aiConversations.unshift(c); ui.aiConvId = c.id; touchMeta(); persistNow('new_conv'); renderRightbar();
   };
-  const cs = container.querySelector('#ai-conv-sel'); if (cs) cs.onchange = () => { ui.aiConvId = cs.value; renderRightbar(); };
+  const cs = container.querySelector('#ai-conv-sel'); if (cs) cs.onchange = () => { ui.aiConvId = cs.value; ui.aiStickBottom = true; renderRightbar(); };
   container.querySelectorAll('[data-aictx]').forEach(chp => chp.onclick = () => { const k = chp.dataset.aictx; ui.aiCtx[k] = !ui.aiCtx[k]; chp.classList.toggle('on', ui.aiCtx[k]); });
   const inp = container.querySelector('#ai-input');
-  inp.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); const v = inp.value; inp.value = ''; sendAiMessage(v); } };
-  container.querySelector('#ai-send').onclick = () => { const v = inp.value; inp.value = ''; sendAiMessage(v); };
+  inp.oninput = () => { ui.aiDraft = inp.value; };
+  inp.onkeydown = e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); const v = inp.value; inp.value = ''; ui.aiDraft = ''; sendAiMessage(v); } };
+  container.querySelector('#ai-send').onclick = () => { const v = inp.value; inp.value = ''; ui.aiDraft = ''; sendAiMessage(v); };
   const stop = container.querySelector('#ai-stop'); if (stop) stop.onclick = () => { if (ui.aiAbort) ui.aiAbort.abort(); };
   container.querySelectorAll('[data-preset]').forEach(btn => btn.onclick = () => {
     const k = btn.dataset.preset; const ch = currentChapter();
@@ -4769,7 +4783,7 @@ function renderAiPanel(container) {
     else if (k === 'outline') p = '请把我刚发给你的整体大纲（或者我们对话里的大纲内容）整理归纳成7个分区内容，调用 set_book_outline 写入全书大纲对应分区，不要照抄原文复述一遍。';
     else if (k === 'co') p = '请把我前面发给你的细纲内容逐章整理好，调用 batch_set_chapter_outlines 写进细纲总表（按章节序号对应，缺的章自动新建，每次5~8章分批调用）。';
     else if (k === 'searchkw') p = '帮我在全书正文、细纲和人物设定里搜一下「';
-    inp.value = p; inp.focus();
+    inp.value = p; ui.aiDraft = p; inp.focus();
   });
   const skBtn = document.getElementById('ai-skill-btn');
   if (skBtn) skBtn.onclick = () => openSkillMountModal();
@@ -4797,9 +4811,19 @@ function renderAiPanelBodyOnly() {
   const stopBtn = document.getElementById('ai-stop');
   if (stopBtn) stopBtn.style.display = ui.aiBusy ? '' : 'none';
 }
+function boxProgScroll(el, top) { if (!el) return; el._ignoreScrollUntil = (typeof performance !== 'undefined' ? performance.now() : Date.now()) + 150; el.scrollTop = top; }
 function renderAiMessagesList() {
   const box = document.getElementById('ai-msgs'); if (!box) return;
-  const stickBottom = window.__aiLiveStream ? (box.scrollHeight - box.scrollTop - box.clientHeight < 200) : (box.scrollHeight - box.scrollTop - box.clientHeight < 120 || ui.aiBusy);
+  if (ui.aiStickBottom === undefined) ui.aiStickBottom = true;
+  const prevTop = box.scrollTop;
+  const stickBottom = ui.aiStickBottom !== false;
+  const openDetailsMap = {}, reasonScrollMap = {};
+  box.querySelectorAll('[data-mid]').forEach(div => {
+    openDetailsMap[div.dataset.mid] = Array.from(div.querySelectorAll('details')).map(d => d.open);
+    const rb = div.querySelector('.reason-body'); if (rb) reasonScrollMap[div.dataset.mid] = rb.scrollTop;
+  });
+  const liveDetEl = document.getElementById('ai-live-reason-det');
+  const liveDetOpen = liveDetEl ? liveDetEl.open : null;
   const b = activeBook();
   const msgs = visibleItems(db.aiMessages).filter(m => m.convId === ui.aiConvId).sort((a, c) => (a.createdAt || 0) - (c.createdAt || 0));
   let html = '';
@@ -4844,7 +4868,7 @@ function renderAiMessagesList() {
       ${m.needKey ? `<button data-gosettings="1" class="tool-btn primary" style="color:#fff">去填 API Key</button>` : ''}
     </div>`;
     if (canParse) inner += `<div class="msg-actions"><button data-parsemsg="${m.id}" style="color:var(--green);border-color:var(--green);font-weight:600">⚡ 免费本地拆章进细纲（不用模型/0积分）</button></div>`;
-    html += `<div class="${isUser ? 'msg user' : 'msg ai'}">${inner}</div>`;
+    html += `<div class="${isUser ? 'msg user' : 'msg ai'}" data-mid="${m.id}">${inner}</div>`;
   }
   html += buildLiveStreamHtml();
   box.innerHTML = html;
@@ -4858,7 +4882,26 @@ function renderAiMessagesList() {
   box.querySelectorAll('[data-ainsert]').forEach(btn => btn.onclick = () => { const m = db.aiMessages.find(x => x.id === btn.dataset.ainsert); if (m) { captureEditorToDB(); insertTextAtCursor('\n\n' + m.content); } });
   box.querySelectorAll('[data-gosettings]').forEach(btn => btn.onclick = openAiSettingsModal);
   box.querySelectorAll('[data-parsemsg]').forEach(btn => btn.onclick = () => { const m = db.aiMessages.find(x => x.id === btn.dataset.parsemsg); if (m) openFreeParserModal(m.content); });
-  if (stickBottom) box.scrollTop = box.scrollHeight;
+  box.querySelectorAll('[data-mid]').forEach(div => {
+    const arr = openDetailsMap[div.dataset.mid];
+    if (arr) div.querySelectorAll('details').forEach((d, i) => { if (i < arr.length) d.open = arr[i]; });
+    const rb = div.querySelector('.reason-body');
+    if (rb && reasonScrollMap[div.dataset.mid] !== undefined) rb.scrollTop = reasonScrollMap[div.dataset.mid];
+  });
+  if (liveDetOpen !== null) { const nd = document.getElementById('ai-live-reason-det'); if (nd) nd.open = liveDetOpen; }
+  boxProgScroll(box, stickBottom ? box.scrollHeight : Math.min(prevTop, Math.max(0, box.scrollHeight - box.clientHeight)));
+  if (!box._aiScrollBound) {
+    box._aiScrollBound = true;
+    box.onwheel = e => { if (e.deltaY < 0) ui.aiStickBottom = false; };
+    box.onpointerdown = () => { box._userGesturing = true; setTimeout(() => { box._userGesturing = false; }, 500); };
+    box.onscroll = () => {
+      const perf = (typeof performance !== 'undefined' ? performance.now() : Date.now());
+      if (perf < (box._ignoreScrollUntil || 0)) return;
+      const dist = box.scrollHeight - box.scrollTop - box.clientHeight;
+      if (dist < 40) ui.aiStickBottom = true;
+      else if (box._userGesturing) ui.aiStickBottom = false;
+    };
+  }
 }
 
 function buildLiveStreamHtml() {
@@ -4888,7 +4931,12 @@ function updateLiveStreamDom(forceRender, fromTimer) {
   if (rText) {
     const newTxt = lv.reasoning || '正在等待模型开始思考（免费模型高峰可能需要几秒到几十秒排队）…';
     if (rText.textContent !== newTxt) rText.textContent = newTxt;
-    if (!lv.reasoningDone) rText.scrollTop = rText.scrollHeight;
+    if (!rText._wBound) {
+      rText._wBound = true;
+      rText.onwheel = e => { if (e.deltaY < 0) lv._reasonHold = true; };
+      rText.onscroll = () => { const perf = (typeof performance !== 'undefined' ? performance.now() : Date.now()); if (perf < (rText._ignoreScrollUntil || 0)) return; if (rText.scrollHeight - rText.scrollTop - rText.clientHeight < 24) lv._reasonHold = false; };
+    }
+    if (!lv.reasoningDone && !lv._reasonHold) boxProgScroll(rText, rText.scrollHeight);
   }
   const rTitle = document.getElementById('ai-live-reason-title');
   if (rTitle) {
@@ -4898,7 +4946,7 @@ function updateLiveStreamDom(forceRender, fromTimer) {
   const det = document.getElementById('ai-live-reason-det');
   if (det && lv.reasoningDone && !lv._autoCollapsed && (lv.content || lv.toolNote)) { det.open = false; lv._autoCollapsed = true; }
   if (cText && cText.textContent !== lv.content) cText.textContent = lv.content;
-  if (!fromTimer && box.scrollHeight - box.scrollTop - box.clientHeight < 200) box.scrollTop = box.scrollHeight;
+  if (!fromTimer && ui.aiStickBottom !== false) boxProgScroll(box, box.scrollHeight);
 }
 
 function renderOutlinePanel(body) {
@@ -5209,10 +5257,13 @@ function refreshAfterExternalSync() {
   if (!db || locked) return;
   sanitizeActiveSelection();
   const ta = document.getElementById('ch-content-inp');
-  const editingHere = ta && document.activeElement === ta;
-  if (editingHere) {
-    // 只更新左侧和字数，绝不打断正在打字的手
+  const aiTa = document.getElementById('ai-input');
+  const editingHere = (ta && document.activeElement === ta) || (aiTa && document.activeElement === aiTa);
+  const modalOpen = (typeof modalStack !== 'undefined' && modalStack.length > 0);
+  if (editingHere || modalOpen) {
+    // 正在写正文、AI 框打字或在弹窗改配置：绝不整页重绘打断输入或关闭弹窗
     renderLeftbar(); renderBookSelect(); renderStatusbar(); renderTabs();
+    if (typeof renderSyncBanner === 'function') renderSyncBanner();
   } else renderAll();
 }
 
@@ -6117,7 +6168,7 @@ function renderSyncPage(area) {
 
 function openAiSettingsModal() {
   showModal({
-    title: '配置 AI 模型接口（用自己的 API Key，不耗平台积分）', wide: true,
+    title: '配置 AI 模型接口（用自己的 API Key，不耗平台积分）', wide: true, dismissable: false,
     body: aiSettingsFormHtml(),
     buttons: [
       { text: '关闭' },
@@ -6426,7 +6477,7 @@ async function boot() {
   document.addEventListener('keydown', e => {
     if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') { e.preventDefault(); if (!locked) manualSaveSnapshot(); }
     if (e.key === 'Escape') {
-      if (modalStack.length) { closeModal(); return; }
+      if (modalStack.length) { const topM = modalStack[modalStack.length - 1]; if (!topM.dataset || topM.dataset.dismissable !== '0') closeModal(); return; }
       if (ui.focusMode) { toggleFocusMode(false); return; }
       document.body.classList.remove('left-drawer-open', 'right-drawer-open');
     }
@@ -6462,3 +6513,4 @@ if (typeof refreshDynamicManifest === "function") { refreshDynamicManifest(); se
 
 <!-- sk_ai_settings_retry_done -->
 <!-- sk_deep_think_toggle_done -->
+<!-- sk_ui3_bugs_fixed_done -->
