@@ -4383,6 +4383,8 @@ function captureStyleSample(ch, before, after) {
     const d = diffChapterText(before, after);
     if (d.addLen + d.remLen < 8) return;                             // 只动几个字不值得归纳
     ch.aiDraftSampledAt = t;
+    if (!Array.isArray(db.styleRules)) db.styleRules = [];
+    if (!Array.isArray(db.styleSamples)) db.styleSamples = [];
     db.styleSamples.unshift({
       id: uid(), bookId: ch.bookId, chapterId: ch.id, chapterTitle: ch.title || '',
       baseLen: d.baseLen, addLen: d.addLen, remLen: d.remLen, rate: Math.round(d.rate * 100) / 100,
@@ -4399,6 +4401,7 @@ function captureStyleSample(ch, before, after) {
 }
 
 function activeStyleRules() {
+  if (!Array.isArray(db.styleRules)) db.styleRules = [];
   return db.styleRules.filter(x => !x.deleted).sort((a, b) => (b.hit || 0) - (a.hit || 0));
 }
 function styleRulesBlock() {
