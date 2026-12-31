@@ -601,8 +601,16 @@ function touchMeta() { if (db) db.meta.updatedAt = now(); }
 function activeBook() {
   const books = visibleItems(db.books);
   let b = db.books.find(x => x.id === state.activeBookId && !x.deleted);
-  if (!b) b = books[0] || null;
-  if (b) state.activeBookId = b.id;
+  if (!b && db.settings && db.settings.lastBookId) b = db.books.find(x => x.id === db.settings.lastBookId && !x.deleted) || null;
+  if (!b && books.length) {
+    let best = null, bestN = -1;
+    for (const x of books) {
+      const n = visibleItems(db.chapters).filter(c => c.bookId === x.id).length;
+      if (n > bestN) { bestN = n; best = x; }
+    }
+    b = (bestN > 0) ? best : books[0];
+  }
+  if (b) { state.activeBookId = b.id; if (db.settings) db.settings.lastBookId = b.id; }
   return b;
 }
 function visibleItems(arr) { return (arr || []).filter(x => !x.deleted); }
@@ -5076,9 +5084,12 @@ function renderShell() {
     if (v === '__new') { newBookDialog(); renderBookSelect(); return; }
     captureEditorToDB();
     state.activeBookId = v; state.activeChapterId = null; ui.aiConvId = '';
+    if (db.settings) db.settings.lastBookId = v;
     const first = orderedChapters(v)[0];
     if (first) { openChapterTab(first.id); } else { ui.view = 'dashboard'; ui.activeTab = 'v:dashboard'; }
-    saveUiLocal(); renderAll();
+    saveUiLocal();
+    try { persistNow('switch_book'); } catch (e) {}
+    renderAll();
   };
   document.getElementById('drawer-mask').onclick = () => { document.body.classList.remove('left-drawer-open', 'right-drawer-open'); };
   document.querySelectorAll('#mobile-bottom button').forEach(btn => {
@@ -5609,10 +5620,12 @@ function renderAiMessagesList() {
     </div>`;
   }
   const priceIn = Number(db.settings.aiPriceIn || 0), priceOut = Number(db.settings.aiPriceOut || 0);
+  const lastMsgId = msgs.length ? msgs[msgs.length - 1].id : '';
   for (const m of msgs) {
     const isUser = m.role === 'user';
     const canParse = isUser && m.content.length > 60 && (/第[0-9零一二三四五六七八九十百千万]+\s*章/.test(m.content) || m.content.split('\n').length > 6);
-    let inner = (m.reasoning ? `<details class="reason-box"><summary>🧠 思考过程${m.reasoningSeconds ? '（用时约 ' + m.reasoningSeconds + ' 秒）' : ''}</summary><div class="reason-body">${esc(m.reasoning)}</div></details>` : '') + `<div style="white-space:pre-wrap">${esc(m.content)}</div>`;
+    const reasonOpen = (m.id === lastMsgId && m.reasoning) ? ' open' : '';
+    let inner = (m.reasoning ? `<details class="reason-box"${reasonOpen}><summary>🧠 思考过程${m.reasoningSeconds ? '（用时约 ' + m.reasoningSeconds + ' 秒）' : ''}</summary><div class="reason-body">${esc(m.reasoning)}</div></details>` : '') + `<div style="white-space:pre-wrap">${esc(m.content)}</div>`;
     if (m.toolTrace && m.toolTrace.length) {
       inner += `<details class="mt8" style="font-size:11px;color:var(--muted)"><summary style="cursor:pointer">🔧 本次实际执行动作记录（${m.toolTrace.length} 步，点看明细）</summary><div style="margin-top:4px;padding:6px 8px;background:var(--panel-bg);border-radius:6px;line-height:1.7">${m.toolTrace.map(t => `<div>• ${esc(t)}</div>`).join('')}</div></details>`;
     }
