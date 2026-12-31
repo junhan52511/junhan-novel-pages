@@ -2022,6 +2022,10 @@ function openSkillEditModal(skillId) {
     <div id="sk-refs-list"></div>
   </div>`;
 
+  const syncRefsFromDom = () => {
+    document.querySelectorAll('.sk-ref-title').forEach(inp => { const i = Number(inp.dataset.i); if (refsDraft[i]) refsDraft[i].title = inp.value; });
+    document.querySelectorAll('.sk-ref-content').forEach(inp => { const i = Number(inp.dataset.i); if (refsDraft[i]) refsDraft[i].content = inp.value; });
+  };
   const renderRefs = () => {
     const box = document.getElementById('sk-refs-list'); if (!box) return;
     box.innerHTML = refsDraft.length ? refsDraft.map((r, i) => `<div class="card" style="padding:8px;margin-bottom:8px">
@@ -2032,10 +2036,6 @@ function openSkillEditModal(skillId) {
       syncRefsFromDom();
       refsDraft.splice(Number(b.dataset.delref), 1); renderRefs();
     });
-  };
-  const syncRefsFromDom = () => {
-    document.querySelectorAll('.sk-ref-title').forEach(inp => { const i = Number(inp.dataset.i); if (refsDraft[i]) refsDraft[i].title = inp.value; });
-    document.querySelectorAll('.sk-ref-content').forEach(inp => { const i = Number(inp.dataset.i); if (refsDraft[i]) refsDraft[i].content = inp.value; });
   };
 
   showModal({
