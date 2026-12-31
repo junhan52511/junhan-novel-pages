@@ -4234,6 +4234,40 @@ function ensureAiConversation() {
   return conv;
 }
 
+function assembleAiHistory(conv, excludeId) {
+  const all = visibleItems(db.aiMessages)
+    .filter(m => m.convId === conv.id && m.id !== excludeId && (m.role === 'user' || m.role === 'assistant'))
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0));
+  const clip = (s) => {
+    s = String(s || '');
+    return s.length > 2200 ? (s.slice(0, 1300) + '\n…[中间省略]…\n' + s.slice(-800)) : s;
+  };
+  const BUDGET = 9000;   // 历史总预算（字符，中文≈1 字 1 token）
+  const MIN_KEEP = 4;    // 至少保留最近 4 轮，否则模型不知道刚说了什么
+  const picked = [];
+  let used = 0;
+  for (let i = all.length - 1; i >= 0; i--) {
+    const m = all[i];
+    const c = clip(m.content);
+    if (picked.length >= MIN_KEEP && used + c.length > BUDGET) break;
+    picked.unshift({ role: m.role, content: c });
+    used += c.length;
+  }
+  const dropped = all.length - picked.length;
+  if (dropped > 0) {
+    const notes = [];
+    const firstUser = all.find(m => m.role === 'user');
+    if (firstUser) {
+      const head = clip(firstUser.content).slice(0, 400);
+      if (!picked.some(p => p.role === 'user' && p.content.slice(0, 40) === head.slice(0, 40))) {
+        notes.push('用户本次会话最初的需求：' + clip(firstUser.content).slice(0, 800));
+      }
+    }
+    notes.push(`（本会话较长，中间 ${dropped} 轮较早的对话已省略。需要细节请直接调用工具读真实数据，不要凭记忆编造。）`);
+    picked.unshift({ role: 'system', content: notes.join('\n\n') });
+  }
+  return picked;
+}
 async function sendAiMessage(rawText, presetMode) {
   const text = String(rawText || '').trim();
   if (!text || ui.aiBusy) return;
@@ -4266,7 +4300,7 @@ async function sendAiMessage(rawText, presetMode) {
   let totalReasoningSec = 0;
   try {
     const ctxBlock = buildContextBlockForAI();
-    const history = visibleItems(db.aiMessages).filter(m => m.convId === conv.id && m.id !== userMsg.id && (m.role === 'user' || m.role === 'assistant')).slice(-12).map(m => ({ role: m.role, content: String(m.content || '').slice(0, 6000) }));
+    const history = assembleAiHistory(conv, userMsg.id);
     const apiMsgs = [{ role: 'system', content: AI_SYSTEM_PROMPT }];
     if (ctxBlock) apiMsgs.push({ role: 'system', content: '以下是当前工作台的相关上下文（随身 Story Bible 与界面状态，供参考；需要更多信息时可调用读取工具）：\n\n' + ctxBlock });
     for (const hm of history) apiMsgs.push(hm);
