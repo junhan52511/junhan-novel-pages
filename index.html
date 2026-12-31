@@ -2278,7 +2278,7 @@ function renderSkillsPage(area) {
 /* ================= AI 扩展工具包（跨书/开书导演/批量校对/搜索体检/导航） ================= */
 /* 说明：本文件只声明函数与函数内运行时逻辑，不依赖顶层执行顺序，由 ai_agent.js 在运行时调用。 */
 
-const EXT_IMMEDIATE_TOOL_NAMES = ['list_all_books', 'switch_book', 'open_chapter', 'open_workbench_view', 'read_chapters_batch', 'search_in_book', 'get_foreshadow_list', 'get_notes_list', 'get_manuscript_health', 'use_skill', 'web_fetch', 'export_book_or_backup', 'create_snapshot', 'list_timemachine_snapshots'];
+const EXT_IMMEDIATE_TOOL_NAMES = ['list_all_books', 'switch_book', 'open_chapter', 'open_workbench_view', 'read_chapters_batch', 'search_in_book', 'get_foreshadow_list', 'get_notes_list', 'get_manuscript_health', 'use_skill', 'web_fetch', 'export_book_or_backup', 'create_snapshot', 'list_timemachine_snapshots', 'spawn_subagent'];
 const EXT_WRITE_TOOL_NAMES = ['create_book', 'update_book_info', 'delete_book', 'delete_chapters', 'apply_proofread_fixes', 'replace_text_in_book', 'upsert_foreshadow', 'install_skill', 'restore_from_recycle', 'delete_characters', 'delete_notes', 'update_appearance_settings', 'move_chapter'];
 // sk_axu_web_cap_done
 
@@ -2409,6 +2409,14 @@ function getExtraToolSchemas() {
       chapterTitle: { type: 'string', description: '要移动的章节标题关键字（与 chapterIndex 二选一）' },
       newIndex: { type: 'integer', description: '移动后放到第几章的位置（1=第1章）' },
       targetVolumeTitle: { type: 'string', description: '可选：同时移动到这一卷下面' }
+    } } } }, 
+    { type: 'function', function: { name: 'spawn_subagent', description: '单独召唤一个或多个全新的“独立子智能体”并行执行任务（默认用于独立盲读审稿：干净全新会话，完全看不到你和用户的聊天历史，也不知道作者写作意图，专门挑逻辑漏洞、人设OOC、节奏问题、AI腔）。当写作技能要求“独立读者审读/子智能体审校”，或用户要求多角度独立评审时使用。子智能体只输出文字报告、不能改书稿；报告返回给你后由你消化汇总。重要：它看不到主对话历史，必须用 chapterIndexes 或 material 把审读材料交给它！会额外消耗当前接口 API token，单次最多3个并行，每轮对话最多累计6个，非必要不滥用。', parameters: { type: 'object', properties: {
+      task: { type: 'string', description: '子智能体任务说明（只召唤1个时用，如：以普通付费读者视角审读这三章，列出前5个最想弃书的问题并给修改建议）' },
+      role: { type: 'string', description: '子智能体角色定位，如：毒舌资深网文读者 / 逻辑考据责编 / 设定一致性审校员（默认：独立苛刻的网文首读责编）' },
+      material: { type: 'string', description: '直接交给子智能体审阅的正文或材料文本（可与 chapterIndexes 一起或单独使用）' },
+      chapterIndexes: { type: 'array', items: { type: 'integer' }, description: '自动把本书这几章的正文和细纲附上给子智能体（第1章=1，最多5章）' },
+      bookTitle: { type: 'string', description: 'chapterIndexes 对应哪本书（默认当前打开的书）' },
+      tasks: { type: 'array', items: { type: 'object', properties: { role: { type: 'string' }, task: { type: 'string' }, material: { type: 'string' } }, required: ['task'] }, description: '需要同时召唤2~3个不同角色子智能体并行干活时传此数组（最多取前3项），比单字段优先' }
     } } } }
   ];
 }
@@ -2628,6 +2636,7 @@ function runExtraImmediateTool(name, args, execCtx) {
   if (name === 'list_timemachine_snapshots') {
     return db.snapshots.filter(s => !s.deleted).slice(0, 30).map(s => ({ id: s.id, title: s.title || s.label, kind: s.kind, time: fmtTime(s.time || s.createdAt) }));
   }
+  if (name === 'spawn_subagent') return runSpawnSubagentTool(args);
   return { error: '未知的即时工具 ' + name };
 }
 
@@ -3273,7 +3282,7 @@ const AI_SYSTEM_PROMPT = `你是「俊晗小说工作台」里的内置写作与
 【铁律：要么调工具，要么说实话，绝不演戏】
 1. 用户要求任何实际操作（新建书、切书、打开18个功能页面任意一个、打开回收站、还原回收站书/章节、导出TXT/CSV/JSON、建时光机快照、移动章节顺序、整理大纲、填细纲、新增/删除章节、写正文、润色、建/删人物卡、删便签、写伏笔、加便签、改错别字、改名/全文替换、改背景主题/字体/字号/行距外观等），【必须调用对应工具】，严禁只在聊天里口头答应，严禁把用户原文复述一遍冒充完成，严禁编造“已写入完成”。
 2. 工具分两类：
-   - 读取/查询/界面跳转类工具（如 list_all_books、switch_book、open_chapter、open_workbench_view、read_chapters_batch、search_in_book、get_manuscript_health 等）：系统会立即执行，你拿到结果后直接回答用户。
+   - 读取/查询/界面跳转类工具（如 list_all_books、switch_book、open_chapter、open_workbench_view、read_chapters_batch、search_in_book、get_manuscript_health、spawn_subagent 等）：系统会立即执行，你拿到结果后直接回答用户。其中 spawn_subagent 可召唤1~3个干净上下文的独立子智能体并行审读/分析（审读正文时必须用 chapterIndexes 或 material 传材料），它能真正满足技能里的“独立读者审读/子智能体审稿”要求；拿到报告后你要作为主编消化汇总再回复用户，并写明“已请 X 个独立子智能体分别审读”，不要把子智能体角色当成真实人类编辑。
    - 写入/修改类工具：调用后系统会把它们放入「待确认清单」让用户勾选确认。所以在你的最终文字里要说“我已经为你整理好了 X 项操作预览，请点下方「确认执行选中项」生效（已自动备份）”，绝对不能说“我已经替你改完了”。如果你只想给建议不想改稿，也可以直接在文字里给方案。
    - 刻意只保留人工点击、AI 不直接执行的不可逆/涉密操作：回收站里的「彻底删除」（永久销毁）、时光机整库快照「覆盖恢复」、修改/关闭工作台访问口令、清除或修改 API Key。遇到这类需求，先用 open_workbench_view 打开对应页面（recycle/timemachine/sync/settings），再告诉用户点哪个按钮即可，不要说自己连打开页面都做不到。
 
@@ -3786,6 +3795,110 @@ async function rawPostLLM(url, body, key, signal, useProxy, onDelta) {
 }
 function getAiDeepThink() { try { return localStorage.getItem('jh_ai_deep_think') !== '0'; } catch (e) { return true; } }
 function setAiDeepThink(v) { try { localStorage.setItem('jh_ai_deep_think', v ? '1' : '0'); } catch (e) {} }
+/* ==== 独立子智能体（干净上下文、无写库工具、走当前已配置的模型接口） ==== */
+async function runSubAgentOneTask(spec, sharedMaterial, labelTag, signal) {
+  const roleText = (spec.role && String(spec.role).trim()) || '你是一位独立、苛刻、有二十年审稿经验的中文网文责编兼普通付费读者。';
+  const sys = roleText + '\n\n【独立性铁律】你是一个被单独召唤出来的全新 AI 实例，没有任何“作者写稿时的主观意图”和主对话记忆。请完全依据本次给你的材料独立判断，不迎合、不捧场、不替作者找补；发现问题直接指出，给具体位置和可操作的建议。你没有修改工作台书稿的权限，只输出你的审读报告/分析结论（结构清晰的 Markdown 要点，直接给干货，不要寒暄客套）。';
+  let userMsg = '【你的任务】\n' + String(spec.task || '').trim() + '\n\n';
+  const matParts = [];
+  if (sharedMaterial && String(sharedMaterial).trim()) matParts.push(String(sharedMaterial).trim());
+  if (spec.material && String(spec.material).trim()) matParts.push(String(spec.material).trim());
+  if (matParts.length) userMsg += '【给你的材料】\n' + matParts.join('\n\n——— 材料分隔 ———\n\n');
+  const msgs = [{ role: 'system', content: sys }, { role: 'user', content: userMsg }];
+  let lastPaint = 0;
+  const resp = await callLLMOnce(msgs, false, signal, (kind, deltaTxt, acc) => {
+    const t = Date.now();
+    if (t - lastPaint < 200) return;
+    lastPaint = t;
+    const rLen = acc ? acc.reasoning.length : 0, cLen = acc ? acc.content.length : 0;
+    const txt = '子智能体「' + labelTag.slice(0, 18) + '」运行中（思考 ' + rLen + ' 字 / 报告 ' + cLen + ' 字）…';
+    if (window.__aiLiveStream) window.__aiLiveStream.toolNote = txt;
+    ui.aiStatusText = txt;
+    const stEl = document.getElementById('ai-status-txt'); if (stEl) stEl.textContent = txt;
+  });
+  const msg = (resp && resp.choices && resp.choices[0] && resp.choices[0].message) || {};
+  const report = String(msg.content || '').trim();
+  return { ok: !!report, role: spec.role || '独立网文责编', task: String(spec.task || '').slice(0, 120), report: report || '（子智能体未输出文字报告，可能 token 额度不足或返回异常）', reasoningChars: msg.reasoning_content ? String(msg.reasoning_content).length : 0 };
+}
+
+async function runSpawnSubagentTool(args) {
+  args = args || {};
+  let specs = Array.isArray(args.tasks) && args.tasks.length ? args.tasks.slice(0, 3) : (args.task ? [{ role: args.role, task: args.task, material: args.material }] : []);
+  if (!specs.length) return { error: '请提供 task 任务说明或 tasks 数组' };
+  const used = Number(window.__aiSubagentBudget || 0);
+  if (used + specs.length > 6) return { error: '本轮对话子智能体调用预算已达上限（最多累计 6 个，防止刷爆接口额度）。请先消化已有报告汇总给用户，确需更多请让用户另发新指令。' };
+  window.__aiSubagentBudget = used + specs.length;
+
+  // 组装章节材料（最多5章，防上下文撑爆）
+  let chapterMaterial = '';
+  let chapterNotes = [];
+  const cIdxs = (Array.isArray(args.chapterIndexes) ? args.chapterIndexes : (args.chapterIndex ? [args.chapterIndex] : [])).slice(0, 5);
+  if (cIdxs.length) {
+    let bk = null;
+    if (args.bookTitle) { const r = aiFindBookByRef(args.bookTitle); if (r.book) bk = r.book; }
+    if (!bk) bk = activeBook();
+    if (bk) {
+      const list = orderedChapters(bk.id);
+      const blocks = [];
+      for (const idxRaw of cIdxs) {
+        const ch = list[Number(idxRaw) - 1];
+        if (!ch) { chapterNotes.push('未找到第 ' + idxRaw + ' 章'); continue; }
+        blocks.push('===== 第 ' + idxRaw + ' 章《' + ch.title + '》（' + chWords(ch.content) + '字）=====\n【细纲】' + (ch.outlineText || '（无）') + '\n【正文】\n' + String(ch.content || '').slice(0, 16000));
+        chapterNotes.push('第' + idxRaw + '章《' + ch.title + '》');
+      }
+      chapterMaterial = '以下材料来自《' + bk.title + '》：\n\n' + blocks.join('\n\n');
+    } else chapterNotes.push('当前没有打开的书，未能自动附带章节');
+  }
+  const sharedMat = chapterMaterial || (typeof currentChapter === 'function' && currentChapter() && !args.material && !specs.some(s => s.material) ? ('（未指定章节，默认附上当前打开的章节《' + currentChapter().title + '》）\n' + String(currentChapter().content || '').slice(0, 16000)) : '');
+
+  const signal = (typeof ui !== 'undefined' && ui.aiAbort && ui.aiAbort.signal) || undefined;
+  const prevLiveNote = window.__aiLiveStream ? window.__aiLiveStream.toolNote : '';
+  const prevStatus = ui.aiStatusText;
+  const t0 = Date.now();
+  try {
+    const results = await Promise.all(specs.map(async (sp, i) => {
+      const tag = sp.role || ('子智能体' + (i + 1));
+      try { return await runSubAgentOneTask(sp, sharedMat, tag, signal); }
+      catch (e) { return { ok: false, role: sp.role || ('子智能体' + (i + 1)), error: (signal && signal.aborted) ? '已被用户点击停止' : (e.message || String(e)) }; }
+    }));
+    return {
+      ok: results.some(r => r.ok),
+      subagentCount: results.length,
+      elapsedSec: Math.round((Date.now() - t0) / 1000),
+      materialsAttached: (chapterNotes.length ? '已附带：' + chapterNotes.join('、') : (sharedMat ? '已附带审读文本材料' : '未附带章节材料')),
+      reports: results,
+      note: '以上是独立子智能体的原始报告（它们没有主对话上下文、也没有改动书稿）。请你作为主编消化后，用中文把关键问题、修改优先级和你准备怎么改整理清楚回复用户；若要把修改写进书稿，请继续调用对应的写入工具生成预览清单让用户确认。'
+    };
+  } finally {
+    if (window.__aiLiveStream) window.__aiLiveStream.toolNote = prevLiveNote || '';
+    ui.aiStatusText = prevStatus && !prevStatus.includes('子智能体') ? prevStatus : '';
+    const stEl = document.getElementById('ai-status-txt'); if (stEl) stEl.textContent = ui.aiStatusText || '';
+  }
+}
+
+function applyThinkingParams(body, base, modelName, deepOn) {
+  const b = String(base || '').toLowerCase(), m = String(modelName || '').toLowerCase();
+  const isDeepSeek = b.indexOf('deepseek.com') !== -1 || m.indexOf('deepseek') === 0;
+  const isVolcDoubao = b.indexOf('volces.com') !== -1 || b.indexOf('volcengine') !== -1 || m.indexOf('doubao-') === 0;
+  const isZhipu = b.indexOf('bigmodel.cn') !== -1 || m.indexOf('glm-') === 0;
+  const isQwen = b.indexOf('modelscope') !== -1 || b.indexOf('dashscope') !== -1 || m.indexOf('qwen') === 0 || m.indexOf('qwq') === 0;
+  const isOpenAIReason = b.indexOf('openai.com') !== -1 && /^(o1|o3|o4|gpt-5)/.test(m);
+  const isOpenRouter = b.indexOf('openrouter.ai') !== -1;
+
+  if (isDeepSeek || isVolcDoubao || isZhipu) {
+    body.thinking = { type: deepOn ? 'enabled' : 'disabled' };
+  } else if (isQwen) {
+    body.enable_thinking = !!deepOn;
+    body.chat_template_kwargs = { enable_thinking: !!deepOn };
+  } else if (isOpenAIReason) {
+    body.reasoning_effort = deepOn ? 'high' : 'minimal';
+  } else if (isOpenRouter) {
+    body.reasoning = deepOn ? { enabled: true } : { enabled: false };
+  } else if (!deepOn) {
+    body.enable_thinking = false; body.chat_template_kwargs = { enable_thinking: false };
+  }
+}
+
 async function callLLMOnce(messages, useTools, signal, onDelta) {
   ensureAiSchemasEnhanced();
   const key = await resolveAiKey();
@@ -3799,7 +3912,7 @@ async function callLLMOnce(messages, useTools, signal, onDelta) {
   if (wantStream) body.stream_options = { include_usage: true };
   const wantTools = useTools && window.__NO_TOOLS_MODELS__.indexOf(modelName) === -1;
   if (wantTools) { body.tools = AI_TOOL_SCHEMAS; body.tool_choice = 'auto'; }
-  if (!getAiDeepThink()) { body.enable_thinking = false; body.chat_template_kwargs = { enable_thinking: false }; }
+  applyThinkingParams(body, base, modelName, getAiDeepThink());
 
   // 内层控制器：把「排队首字节超时 120s / 流内空闲超时 120s」与用户点「停止」区分开
   const inner = new AbortController();
@@ -3831,6 +3944,14 @@ async function callLLMOnce(messages, useTools, signal, onDelta) {
       if (/tools|tool_calls|tool_choice|functions\b|tool 参数|不支持.*工具/i.test(em)) {
         if (window.__NO_TOOLS_MODELS__.indexOf(modelName) === -1) window.__NO_TOOLS_MODELS__.push(modelName);
         delete body.tools; delete body.tool_choice;
+        res = await sendCur();
+      }
+    }
+    // 思考参数不被当前模型/网关支持时：自动剔除思考专属参数并重试一次（保证任何模型都能正常回答）
+    if (!res.ok && (res.status === 400 || res.status === 422 || res.status === 404) && (body.thinking !== undefined || body.enable_thinking !== undefined || body.chat_template_kwargs !== undefined || body.reasoning !== undefined || body.reasoning_effort !== undefined)) {
+      const em = errTextOf(res);
+      if (/thinking|reasoning|enable_thinking|chat_template_kwargs/i.test(em)) {
+        delete body.thinking; delete body.enable_thinking; delete body.chat_template_kwargs; delete body.reasoning; delete body.reasoning_effort;
         res = await sendCur();
       }
     }
@@ -3959,7 +4080,7 @@ function ensureAiConversation() {
 async function sendAiMessage(rawText, presetMode) {
   const text = String(rawText || '').trim();
   if (!text || ui.aiBusy) return;
-  ui.aiBusy = true; ui.aiStatusText = '正在连接模型…'; ui.aiStickBottom = true;
+  ui.aiBusy = true; ui.aiStatusText = '正在连接模型…'; ui.aiStickBottom = true; window.__aiSubagentBudget = 0;
   const conv = ensureAiConversation();
   const userMsg = { id: uid(), convId: conv.id, role: 'user', content: text, createdAt: now(), updatedAt: now() };
   db.aiMessages.push(userMsg);
@@ -6732,3 +6853,4 @@ if (typeof refreshDynamicManifest === "function") { refreshDynamicManifest(); se
 <!-- sk_deep_audit_fix_done -->
 <!-- sk_sync_no_clobber_done -->
 <!-- sk_ai_more_tools_done -->
+<!-- sk_think_universal_and_subagent_done -->
