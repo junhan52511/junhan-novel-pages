@@ -3574,6 +3574,8 @@ async function rawPostLLM(url, body, key, signal, useProxy, onDelta) {
   const res = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + key }, body: JSON.stringify(body), signal });
   return await parseLLMHttpResponse(res, onDelta);
 }
+function getAiDeepThink() { try { return localStorage.getItem('jh_ai_deep_think') !== '0'; } catch (e) { return true; } }
+function setAiDeepThink(v) { try { localStorage.setItem('jh_ai_deep_think', v ? '1' : '0'); } catch (e) {} }
 async function callLLMOnce(messages, useTools, signal, onDelta) {
   ensureAiSchemasEnhanced();
   const key = await resolveAiKey();
@@ -3587,6 +3589,7 @@ async function callLLMOnce(messages, useTools, signal, onDelta) {
   if (wantStream) body.stream_options = { include_usage: true };
   const wantTools = useTools && window.__NO_TOOLS_MODELS__.indexOf(modelName) === -1;
   if (wantTools) { body.tools = AI_TOOL_SCHEMAS; body.tool_choice = 'auto'; }
+  if (!getAiDeepThink()) { body.enable_thinking = false; body.chat_template_kwargs = { enable_thinking: false }; }
 
   // 内层控制器：把「排队首字节超时 120s / 流内空闲超时 120s」与用户点「停止」区分开
   const inner = new AbortController();
@@ -4702,6 +4705,7 @@ function renderAiPanel(container) {
     <div class="panel-pad" style="padding-top:4px;padding-bottom:2px;border-top:1px solid var(--border)" id="ai-skill-bar">
       <div class="row" style="gap:4px">
         <button class="chip" id="ai-skill-btn" title="给本轮对话手动挂载技能，或打开技能库">🧩 技能</button>
+        <button class="chip ${getAiDeepThink() ? 'on' : ''}" id="ai-think-btn" title="开启：模型先深度思考再回答（复杂大纲/推演推荐）；关闭：跳过思考草稿直接作答，速度更快（润色/问答推荐）。支持切换的模型（如魔搭 Qwen）会真正关闭思考；个别强制思考模型可能仅隐藏思考显示。">🧠 深度思考：${getAiDeepThink() ? '开' : '关'}</button>
         ${getActivePinnedSkills().map(s => `<span class="chip on" title="已手动挂载：本次对话自动带上该技能正文">${esc(s.name)} <b data-unpinskill="${s.id}" style="cursor:pointer;margin-left:2px">×</b></span>`).join('')}
       </div>
     </div>
@@ -4769,6 +4773,8 @@ function renderAiPanel(container) {
   });
   const skBtn = document.getElementById('ai-skill-btn');
   if (skBtn) skBtn.onclick = () => openSkillMountModal();
+  const thinkBtn = document.getElementById('ai-think-btn');
+  if (thinkBtn) thinkBtn.onclick = () => { const nv = !getAiDeepThink(); setAiDeepThink(nv); thinkBtn.classList.toggle('on', nv); thinkBtn.textContent = nv ? '🧠 深度思考：开' : '🧠 深度思考：关'; toast(nv ? '深度思考已开启：模型先推理再作答' : '深度思考已关闭：跳过思考草稿，回复更快', 'ok'); };
   container.querySelectorAll('[data-unpinskill]').forEach(x => x.onclick = () => {
     setPinnedSkillIds(getPinnedSkillIds().filter(id => id !== x.dataset.unpinskill));
     renderRightbar();
@@ -6455,3 +6461,4 @@ if (typeof refreshDynamicManifest === "function") { refreshDynamicManifest(); se
 </script>
 
 <!-- sk_ai_settings_retry_done -->
+<!-- sk_deep_think_toggle_done -->
