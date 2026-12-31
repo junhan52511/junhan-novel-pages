@@ -2278,8 +2278,8 @@ function renderSkillsPage(area) {
 /* ================= AI 扩展工具包（跨书/开书导演/批量校对/搜索体检/导航） ================= */
 /* 说明：本文件只声明函数与函数内运行时逻辑，不依赖顶层执行顺序，由 ai_agent.js 在运行时调用。 */
 
-const EXT_IMMEDIATE_TOOL_NAMES = ['list_all_books', 'switch_book', 'open_chapter', 'open_workbench_view', 'read_chapters_batch', 'search_in_book', 'get_foreshadow_list', 'get_notes_list', 'get_manuscript_health', 'use_skill', 'web_fetch'];
-const EXT_WRITE_TOOL_NAMES = ['create_book', 'update_book_info', 'delete_book', 'delete_chapters', 'apply_proofread_fixes', 'replace_text_in_book', 'upsert_foreshadow', 'install_skill'];
+const EXT_IMMEDIATE_TOOL_NAMES = ['list_all_books', 'switch_book', 'open_chapter', 'open_workbench_view', 'read_chapters_batch', 'search_in_book', 'get_foreshadow_list', 'get_notes_list', 'get_manuscript_health', 'use_skill', 'web_fetch', 'export_book_or_backup', 'create_snapshot', 'list_timemachine_snapshots'];
+const EXT_WRITE_TOOL_NAMES = ['create_book', 'update_book_info', 'delete_book', 'delete_chapters', 'apply_proofread_fixes', 'replace_text_in_book', 'upsert_foreshadow', 'install_skill', 'restore_from_recycle', 'delete_characters', 'delete_notes', 'update_appearance_settings', 'move_chapter'];
 // sk_axu_web_cap_done
 
 function stripSchemaDescriptions(node) {
@@ -2303,8 +2303,8 @@ function getExtraToolSchemas() {
     { type: 'function', function: { name: 'open_chapter', description: '帮用户把指定章节打开到编辑器里给他看（立即跳转界面，不改内容）。用户说“打开第X章看看”“跳到某章”时用它。', parameters: { type: 'object', properties: {
       chapterIndex: { type: 'integer', description: '章序号（第1章=1）' }, chapterTitle: { type: 'string', description: '按标题关键字找章' }, chapterId: { type: 'string' }, bookTitle: { type: 'string', description: '可选，在哪本书里找；不填在全书库和当前书里找' }
     } } } },
-    { type: 'function', function: { name: 'open_workbench_view', description: '打开工作台的某个功能页面给用户看（如全书大纲 outline、细纲总表 choutline、人物卡 characters、伏笔追踪 foreshadow、文字校对 proofread、时光机 timemachine、回收站 recycle、接口设置 settings）。', parameters: { type: 'object', properties: {
-      view: { type: 'string', description: '页面标识或中文名，如 outline / choutline / characters / world / foreshadow / proofread / stats / search / timemachine / backup / settings' }, bookTitle: { type: 'string', description: '可选，先切到某本书再打开该页' }
+    { type: 'function', function: { name: 'open_workbench_view', description: '打开工作台任意功能页面给用户看（可打开全部18个页面：dashboard作品总览、outline全书大纲、choutline细纲总表、chapters章节列表、characters人物卡、world世界观、foreshadow伏笔追踪、notes灵感便签、names起名助手、proofread文字校对、stats码字统计、search搜索替换、timemachine时光机、recycle回收站、backup导出与备份、sync安全与云同步、settings接口与外观、skills技能库）。', parameters: { type: 'object', properties: {
+      view: { type: 'string', description: '页面标识或中文名，如 recycle回收站 / outline / choutline / characters / world / foreshadow / proofread / stats / search / timemachine / backup / settings' }, bookTitle: { type: 'string', description: '可选，先切到某本书再打开该页' }
     }, required: ['view'] } } },
     { type: 'function', function: { name: 'read_chapters_batch', description: '一次连续读取多章的正文和细纲（审阅、润色多章、跨章检查剧情时用，最多一次10章）。', parameters: { type: 'object', properties: {
       chapterIndexes: { type: 'array', items: { type: 'integer' }, description: '要读的章序号数组，如 [1,2,3]' }, startChapter: { type: 'integer', description: '起始章序号（配合 endChapter 读一个区间）' }, endChapter: { type: 'integer' }, bookTitle: { type: 'string', description: '可选，默认当前书' }
@@ -2369,6 +2369,46 @@ function getExtraToolSchemas() {
       name: { type: 'string', description: '可选：手动指定技能名称（默认取 SKILL.md 里的 name）' },
       tags: { type: 'string', description: '可选：技能标签，逗号分隔' },
       autoAdapt: { type: 'boolean', description: '可选：是否自动注入工作台模块适配说明，默认 true（推荐保持 true）' }
+    } } } }, 
+    { type: 'function', function: { name: 'export_book_or_backup', description: '导出书籍 TXT 正文、大纲与细纲 TXT、细纲 CSV 表格或全库 JSON 备份到本机下载（立即触发浏览器下载，不改书稿数据）。', parameters: { type: 'object', properties: {
+      format: { type: 'string', enum: ['txt', 'outline_txt', 'csv', 'json'], description: 'txt=当前书正文TXT(默认)；outline_txt=大纲与细纲TXT；csv=细纲CSV；json=全库完整备份' },
+      bookTitle: { type: 'string', description: '导出哪本书（json 不需要，默认当前书）' },
+      volumeTitle: { type: 'string', description: 'format=txt 时可选，只导出某一卷的正文' }
+    } } } },
+    { type: 'function', function: { name: 'create_snapshot', description: '立即在「时光机」创建一份全库完整快照（立即执行，用于大规模改稿前留底备份）。', parameters: { type: 'object', properties: {
+      label: { type: 'string', description: '快照备注名称，如“重写第4章前留底”' }
+    } } } },
+    { type: 'function', function: { name: 'list_timemachine_snapshots', description: '读取时光机里现有的全库/章节快照清单（标题、时间、类型）。', parameters: { type: 'object', properties: {} } } },
+    { type: 'function', function: { name: 'restore_from_recycle', description: '把回收站里的整本书或已删章节还原回来（预览确认后生效；还原章节时若它所属的原书也在回收站，会自动把原书一起还原，保证章节回到原书而不是串到别的书）。', parameters: { type: 'object', properties: {
+      bookTitle: { type: 'string', description: '要还原的已删整本书名（如 丹武万年：专坑瞧不起我的人）' },
+      chapterTitles: { type: 'array', items: { type: 'string' }, description: '要还原的已删章节标题关键字数组' },
+      allTrashedBooks: { type: 'boolean', description: 'true 表示还原回收站里全部已删整书' },
+      allTrashedChapters: { type: 'boolean', description: 'true 表示还原回收站里全部已删章节' }
+    } } } },
+    { type: 'function', function: { name: 'delete_characters', description: '删除指定的人物卡（软删除标记，不进回收站页面列表，预览确认后生效）。', parameters: { type: 'object', properties: {
+      bookTitle: { type: 'string', description: '在哪本书删人物（默认当前书）' },
+      names: { type: 'array', items: { type: 'string' }, description: '要删除的人物名字或别名数组' },
+      name: { type: 'string', description: '只删一个人物时传名字' }
+    } } } },
+    { type: 'function', function: { name: 'delete_notes', description: '删除灵感便签（按便签 id 或内容关键字匹配，预览确认后生效）。可先调 get_notes_list 拿 id。', parameters: { type: 'object', properties: {
+      bookTitle: { type: 'string' },
+      id: { type: 'string', description: '便签 id（推荐，精确删除）' },
+      keyword: { type: 'string', description: '按便签内容包含的关键字匹配删除' }
+    } } } },
+    { type: 'function', function: { name: 'update_appearance_settings', description: '修改工作台外观排版：背景主题（暖纸黄paper/护眼绿green/纯白white/深灰暗色dark/夜蓝nightblue）、字体（serif宋体/sans黑体/kaiti楷体/fangsong仿宋）、字号、行距、稿纸宽度、每日码字目标（预览确认后生效并立即应用）。', parameters: { type: 'object', properties: {
+      theme: { type: 'string', description: 'paper/green/white/dark/nightblue，或中文主题名' },
+      fontFamily: { type: 'string', description: 'serif/sans/kaiti/fangsong，或中文：宋体/黑体/楷体/仿宋' },
+      fontSize: { type: 'number', description: '字号 px，14~28' },
+      lineHeight: { type: 'number', description: '行距倍数，1.3~3' },
+      pageWidth: { type: 'number', description: '稿纸宽度 px，600~1300' },
+      dailyGoal: { type: 'number', description: '每日码字目标字数' }
+    } } } },
+    { type: 'function', function: { name: 'move_chapter', description: '调整章节顺序位置（把某章移动到第几章的位置），或把某章移到指定分卷下（预览确认后生效，自动重排 sort 序号）。', parameters: { type: 'object', properties: {
+      bookTitle: { type: 'string' },
+      chapterIndex: { type: 'integer', description: '要移动的章原序号' },
+      chapterTitle: { type: 'string', description: '要移动的章节标题关键字（与 chapterIndex 二选一）' },
+      newIndex: { type: 'integer', description: '移动后放到第几章的位置（1=第1章）' },
+      targetVolumeTitle: { type: 'string', description: '可选：同时移动到这一卷下面' }
     } } } }
   ];
 }
@@ -2560,6 +2600,33 @@ function runExtraImmediateTool(name, args, execCtx) {
       characters: charStats, neverAppearedCharacters: charStats.filter(c => c.appearChapterCount === 0 && writtenChs > 0).map(c => c.name),
       foreshadowSummary: { total: fs.length, unresolvedCount: openFs.length, unresolvedList: openFs.slice(0, 25).map(f => ({ content: f.content, planChapterLabel: f.planChapterLabel || '未定', status: f.status })) }
     };
+  }
+  if (name === 'export_book_or_backup') {
+    if (typeof captureEditorToDB === 'function') captureEditorToDB();
+    const fmt = args.format || 'txt';
+    try {
+      if (fmt === 'json') { exportFullJson(); return { ok: true, downloaded: '全库 JSON 备份文件' }; }
+      const bk = args.bookTitle ? aiFindBookByRef(args.bookTitle).book : activeBook();
+      if (!bk) return { error: '找不到要导出的书（' + (args.bookTitle || '当前书') + '），可先调 list_all_books' };
+      if (fmt === 'csv') { exportOutlineCsv(bk.id); return { ok: true, downloaded: bk.title + '-细纲.csv' }; }
+      if (fmt === 'outline_txt') {
+        const o = getOutline(bk.id);
+        const out = '《' + bk.title + '》大纲与细纲\n\n' + OUTLINE_FIELDS.map(([k, l]) => '【' + l + '】\n' + (o[k] || '')).join('\n\n') + '\n\n—— 逐章细纲 ——\n\n' + orderedChapters(bk.id).map((c, i) => (i + 1) + '. ' + c.title + '\n' + (c.outlineText || '（无）')).join('\n\n');
+        downloadText(bk.title + '-大纲与细纲.txt', out, 'text/plain;charset=utf-8');
+        return { ok: true, downloaded: bk.title + '-大纲与细纲.txt' };
+      }
+      let volId;
+      if (args.volumeTitle) { const v = bookVolumes(bk.id).find(x => x.title === args.volumeTitle || x.title.includes(args.volumeTitle)); if (v) volId = v.id; }
+      exportBookTxt(bk.id, volId);
+      return { ok: true, downloaded: bk.title + (volId ? '（指定卷）' : '-全书') + '.txt' };
+    } catch (e) { return { error: '导出失败：' + (e.message || e) }; }
+  }
+  if (name === 'create_snapshot') {
+    if (typeof captureEditorToDB === 'function') captureEditorToDB();
+    return createFullBackupSnapshot(args.label || 'AI 手动建全库快照').then(snap => { touchMeta(); persistNow('ai_snapshot'); return { ok: true, id: snap.id, title: snap.title, note: '已在时光机建好全库快照' }; });
+  }
+  if (name === 'list_timemachine_snapshots') {
+    return db.snapshots.filter(s => !s.deleted).slice(0, 30).map(s => ({ id: s.id, title: s.title || s.label, kind: s.kind, time: fmtTime(s.time || s.createdAt) }));
   }
   return { error: '未知的即时工具 ' + name };
 }
@@ -2981,6 +3048,61 @@ function buildExtraWriteAction(name, args, writeCtx) {
     if (!args.content) throw toolArgError('伏笔内容 content 不能为空');
     return [{ id: uid(), kind: 'upsert_foreshadow', bookId: tgt.bookId, bookTitle: tgt.bookTitle, label: `${args.id ? '更新' : '新增'}伏笔记录：${String(args.content).slice(0, 36)}`, detail: `目标书：《${tgt.bookTitle}》\n伏笔：${args.content}\n埋设章序号：${args.plantChapterIndex || '未指定'} · 计划回收：${args.planChapterLabel || '未定'} · 状态：${args.status || 'planted'}`, payload: { ...args } }];
   }
+  if (name === 'restore_from_recycle') {
+    let booksToRestore = db.books.filter(b => b.deleted);
+    if (!args.allTrashedBooks) booksToRestore = args.bookTitle ? booksToRestore.filter(b => b.title === args.bookTitle || b.title.includes(args.bookTitle)) : [];
+    let chsToRestore = db.chapters.filter(c => c.deleted);
+    if (!args.allTrashedChapters) {
+      const kws = Array.isArray(args.chapterTitles) ? args.chapterTitles.map(x => String(x).trim()).filter(Boolean) : [];
+      chsToRestore = kws.length ? chsToRestore.filter(c => kws.some(k => c.title.includes(k))) : [];
+    }
+    // 还原某本书时，不再重复单独还原它下面“整书连坐删除但未单独标删”的正常章节（只还原被单独标删的）
+    if (!booksToRestore.length && !chsToRestore.length) throw toolArgError('回收站里没有匹配到要还原的书或章节。可先调 open_workbench_view 打开回收站查看，或换更准确的标题关键字。');
+    const lines = [];
+    booksToRestore.forEach(b => lines.push('整本书：《' + b.title + '》（含其在架未单独删除章节）'));
+    chsToRestore.forEach(c => { const ob = db.books.find(b => b.id === c.bookId); lines.push('章节：《' + c.title + '》（' + chWords(c.content) + '字，原属《' + (ob ? ob.title : '?') + '》）'); });
+    return [{ id: uid(), kind: 'restore_from_recycle', label: '从回收站还原（' + booksToRestore.length + ' 本书、' + chsToRestore.length + ' 个单独删除章节）', detail: lines.join('\n') + '\n说明：章节若原书也在回收站，会把原书一并还原，不会串到别的书。', payload: { bookIds: booksToRestore.map(b => b.id), chapterIds: chsToRestore.map(c => c.id) } }];
+  }
+  if (name === 'delete_characters') {
+    const wt = aiResolveWriteTarget(args, writeCtx || { createdBooks: [] });
+    const kws = (Array.isArray(args.names) ? args.names : []).concat(args.name ? [args.name] : []).map(s => String(s).trim()).filter(Boolean);
+    if (!kws.length) throw toolArgError('delete_characters 需要提供 name 或 names');
+    const scope = args.allBooks ? visibleItems(db.characters) : visibleItems(db.characters).filter(c => c.bookId === wt.bookId);
+    const matched = scope.filter(c => kws.some(k => c.name === k || c.name.includes(k) || String(c.aliases || '').includes(k)));
+    if (!matched.length) throw toolArgError('未找到匹配的人物卡：' + kws.join('、'));
+    return [{ id: uid(), kind: 'delete_characters', bookId: wt.bookId, bookTitle: wt.bookTitle, label: '删除 ' + matched.length + ' 张人物卡', detail: matched.map(c => '• ' + c.name + '（' + (c.identity || '') + '）').join('\n'), payload: { ids: matched.map(c => c.id) } }];
+  }
+  if (name === 'delete_notes') {
+    const wt = aiResolveWriteTarget(args, writeCtx || { createdBooks: [] });
+    if (!args.id && !args.keyword) throw toolArgError('delete_notes 需要提供 id 或 keyword');
+    let list = visibleItems(db.notes);
+    if (!args.id) list = list.filter(n => n.bookId === wt.bookId);
+    const matched = list.filter(n => args.id ? n.id === args.id : String(n.content || '').includes(String(args.keyword))).slice(0, 30);
+    if (!matched.length) throw toolArgError('没有找到匹配的便签');
+    return [{ id: uid(), kind: 'delete_notes', bookId: wt.bookId, bookTitle: wt.bookTitle, label: '删除 ' + matched.length + ' 条便签', detail: matched.map(n => '• ' + String(n.content || '').slice(0, 80)).join('\n'), payload: { ids: matched.map(n => n.id) } }];
+  }
+  if (name === 'update_appearance_settings') {
+    const themeMap = { '暖纸黄': 'paper', '默认': 'paper', '护眼绿': 'green', '纯白': 'white', '深灰暗色': 'dark', '暗色': 'dark', '夜蓝': 'nightblue' };
+    const fontMap = { '宋体': 'serif', '衬线': 'serif', '黑体': 'sans', '无衬线': 'sans', '楷体': 'kaiti', '仿宋': 'fangsong' };
+    const payload = {};
+    if (args.theme) payload.theme = themeMap[args.theme] || args.theme;
+    if (args.fontFamily) payload.fontFamily = fontMap[args.fontFamily] || args.fontFamily;
+    if (args.fontSize !== undefined) payload.fontSize = Math.min(28, Math.max(14, Number(args.fontSize) || 18));
+    if (args.lineHeight !== undefined) payload.lineHeight = Math.min(3, Math.max(1.3, Number(args.lineHeight) || 1.95));
+    if (args.pageWidth !== undefined) payload.pageWidth = Math.min(1300, Math.max(600, Number(args.pageWidth) || 840));
+    if (args.dailyGoal !== undefined) payload.dailyGoal = Number(args.dailyGoal) || 4000;
+    if (!Object.keys(payload).length) throw toolArgError('请至少传一个要修改的外观字段（theme/fontFamily/fontSize/lineHeight/pageWidth/dailyGoal）');
+    return [{ id: uid(), kind: 'update_appearance_settings', label: '修改外观排版偏好', detail: Object.entries(payload).map(([k, v]) => k + ' → ' + v).join('\n'), payload }];
+  }
+  if (name === 'move_chapter') {
+    const wt = aiResolveWriteTarget(args, writeCtx || { createdBooks: [] });
+    const f = findChapterByArgs(wt.bookId, args);
+    if (!f) throw toolArgError('move_chapter 找不到要移动的章节');
+    const newIndex = Number(args.newIndex) || 0;
+    if (!newIndex && !args.targetVolumeTitle) throw toolArgError('请提供 newIndex（移动到第几章）或 targetVolumeTitle');
+    const maxIdx = orderedChapters(wt.bookId).length;
+    return [{ id: uid(), kind: 'move_chapter', bookId: wt.bookId, bookTitle: wt.bookTitle, label: '移动章节：《' + f.ch.title + '》', detail: (newIndex ? '移动到第 ' + newIndex + ' 章位置（全书共 ' + maxIdx + ' 章）' : '') + (args.targetVolumeTitle ? (newIndex ? '\n' : '') + '并移入卷「' + args.targetVolumeTitle + '」' : ''), payload: { chapterId: f.ch.id, newIndex, targetVolumeTitle: args.targetVolumeTitle || '' } }];
+  }
   return null;
 }
 
@@ -3084,6 +3206,61 @@ function executeExtraWriteAction(act) {
     f.updatedAt = nowTs; touchMeta();
     return `已保存伏笔「${(f.content || '').slice(0, 20)}」（状态：${f.status}）`;
   }
+  if (kind === 'restore_from_recycle') {
+    const bIds = p.bookIds || [], cIds = p.chapterIds || [];
+    let restoredBooks = 0, restoredChs = 0;
+    for (const id of bIds) { const b = db.books.find(x => x.id === id); if (b && b.deleted) { b.deleted = false; b.updatedAt = nowTs; restoredBooks++; } }
+    for (const id of cIds) {
+      const ch = db.chapters.find(x => x.id === id); if (!ch) continue;
+      ch.deleted = false; ch.updatedAt = nowTs; restoredChs++;
+      const bk = db.books.find(b => b.id === ch.bookId);
+      if (bk && bk.deleted) { bk.deleted = false; bk.updatedAt = nowTs; restoredBooks++; }
+      if (bk) {
+        let vol = db.volumes.find(v => v.id === ch.volumeId && !v.deleted);
+        if (!vol) { const fv = bookVolumes(bk.id)[0]; ch.volumeId = fv ? fv.id : null; }
+      }
+    }
+    const curBk = db.books.find(b => b.id === state.activeBookId && !b.deleted);
+    if (!curBk) { const firstAlive = db.books.find(b => bIds.indexOf(b.id) !== -1 && !b.deleted) || aiAllBooks()[0]; if (firstAlive) { state.activeBookId = firstAlive.id; state.activeChapterId = null; } }
+    touchMeta();
+    return '已从回收站还原：' + restoredBooks + ' 本书、' + restoredChs + ' 个单独删除的章节（书与章节已保持原归属，未串书）。';
+  }
+  if (kind === 'delete_characters') {
+    let cnt = 0; for (const c of db.characters) { if ((p.ids || []).indexOf(c.id) !== -1 && !c.deleted) { c.deleted = true; c.updatedAt = nowTs; cnt++; } }
+    touchMeta(); return '已删除 ' + cnt + ' 张人物卡';
+  }
+  if (kind === 'delete_notes') {
+    let cnt = 0; for (const n of db.notes) { if ((p.ids || []).indexOf(n.id) !== -1 && !n.deleted) { n.deleted = true; n.updatedAt = nowTs; cnt++; } }
+    touchMeta(); return '已删除 ' + cnt + ' 条便签';
+  }
+  if (kind === 'update_appearance_settings') {
+    const s = db.settings;
+    if (p.theme) s.theme = p.theme;
+    if (p.fontFamily) s.fontFamily = p.fontFamily;
+    if (p.fontSize !== undefined) s.fontSize = p.fontSize;
+    if (p.lineHeight !== undefined) s.lineHeight = p.lineHeight;
+    if (p.pageWidth !== undefined) s.pageWidth = p.pageWidth;
+    if (p.dailyGoal !== undefined) s.dailyGoal = p.dailyGoal;
+    s.aiSettingsUpdatedAt = nowTs; applyTheme(); touchMeta();
+    return '外观设置已应用：' + Object.entries(p).map(([k, v]) => k + '=' + v).join('，');
+  }
+  if (kind === 'move_chapter') {
+    aiExistingBookForWrite(bookId);
+    const ordered = orderedChapters(bookId);
+    const idx = ordered.findIndex(c => c.id === p.chapterId);
+    if (idx === -1) return '未找到该章节（可能已被移入回收站）';
+    const [item] = ordered.splice(idx, 1);
+    if (p.targetVolumeTitle) {
+      const vols = bookVolumes(bookId);
+      const v = vols.find(x => x.title === p.targetVolumeTitle) || vols.find(x => x.title.includes(p.targetVolumeTitle));
+      if (v) item.volumeId = v.id;
+    }
+    let pos = Math.min(ordered.length, Math.max(0, (p.newIndex || 1) - 1));
+    ordered.splice(pos, 0, item);
+    ordered.forEach((c, i) => { if (c.sort !== i + 1) { c.sort = i + 1; c.updatedAt = nowTs; } });
+    touchMeta();
+    return '《' + item.title + '》已移动到第 ' + (pos + 1) + ' 章位置' + (p.targetVolumeTitle ? '（卷：' + p.targetVolumeTitle + '）' : '');
+  }
   return undefined;
 }
 
@@ -3094,10 +3271,11 @@ window.__NO_TOOLS_MODELS__ = window.__NO_TOOLS_MODELS__ || [];
 const AI_SYSTEM_PROMPT = `你是「俊晗小说工作台」里的内置写作与操作助手，拥有直接操作整个工作台（跨书库、书籍资料、大纲、分卷、细纲、正文、人物卡、世界观、伏笔、便签、校对、界面导航）的工具（tools）。
 
 【铁律：要么调工具，要么说实话，绝不演戏】
-1. 用户要求任何实际操作（新建书、切书、打开某章/页面、整理大纲、填细纲、新增/删除章节、写正文、润色、建人物卡、写伏笔、加便签、改错别字、改名/全文替换等），【必须调用对应工具】，严禁只在聊天里口头答应，严禁把用户原文复述一遍冒充完成，严禁编造“已写入完成”。
+1. 用户要求任何实际操作（新建书、切书、打开18个功能页面任意一个、打开回收站、还原回收站书/章节、导出TXT/CSV/JSON、建时光机快照、移动章节顺序、整理大纲、填细纲、新增/删除章节、写正文、润色、建/删人物卡、删便签、写伏笔、加便签、改错别字、改名/全文替换、改背景主题/字体/字号/行距外观等），【必须调用对应工具】，严禁只在聊天里口头答应，严禁把用户原文复述一遍冒充完成，严禁编造“已写入完成”。
 2. 工具分两类：
    - 读取/查询/界面跳转类工具（如 list_all_books、switch_book、open_chapter、open_workbench_view、read_chapters_batch、search_in_book、get_manuscript_health 等）：系统会立即执行，你拿到结果后直接回答用户。
    - 写入/修改类工具：调用后系统会把它们放入「待确认清单」让用户勾选确认。所以在你的最终文字里要说“我已经为你整理好了 X 项操作预览，请点下方「确认执行选中项」生效（已自动备份）”，绝对不能说“我已经替你改完了”。如果你只想给建议不想改稿，也可以直接在文字里给方案。
+   - 刻意只保留人工点击、AI 不直接执行的不可逆/涉密操作：回收站里的「彻底删除」（永久销毁）、时光机整库快照「覆盖恢复」、修改/关闭工作台访问口令、清除或修改 API Key。遇到这类需求，先用 open_workbench_view 打开对应页面（recycle/timemachine/sync/settings），再告诉用户点哪个按钮即可，不要说自己连打开页面都做不到。
 
 【思考效率铁律（防止长时间只思考不输出）】
 - 内部思考（reasoning）保持简短聚焦：不要反复重述用户原话、罗列大量备选方案或反复自我推翻；想清楚参数就立即发起工具调用或给出正式回答。
@@ -4414,7 +4592,7 @@ function renderLeftbar() {
   el.innerHTML = `<div class="left-nav">
       ${navGroup('创作与大纲', [['dashboard','📊','作品总览'],['outline','🧭','全书大纲'],['choutline','🧩','细纲总表'],['chapters','📚','章节列表']])}
       ${navGroup('人物与世界', [['characters','👤','人物卡'],['world','🌐','世界观'],['foreshadow','🧵','伏笔追踪'],['notes','💡','灵感便签'],['names','🎲','起名助手']])}
-      ${navGroup('校对与工具', [['skills','🧠','技能库'],['proofread','✅','全文校对'],['stats','📈','码字统计'],['search','🔍','搜索替换'],['timemachine','⏳','时光机'],['backup','💾','导出与备份'],['sync','🔐','安全与同步'],['settings','⚙️','接口与设置']])}
+      ${navGroup('校对与工具', [['skills','🧠','技能库'],['proofread','✅','全文校对'],['stats','📈','码字统计'],['search','🔍','搜索替换'],['timemachine','⏳','时光机'],['recycle','🗑️','回收站'],['backup','💾','导出与备份'],['sync','🔐','安全与同步'],['settings','⚙️','接口与设置']])}
     </div>
     <div class="tree-head"><span>卷章目录（${orderedChapters(bookId).length} 章）</span><span class="row" style="gap:4px"><button class="tool-btn" id="tree-newvol" style="padding:2px 6px">+卷</button><button class="tool-btn" id="tree-newch" style="padding:2px 6px">+章</button></span></div>
     <div class="tree-wrap" id="tree-wrap"></div>`;
@@ -6553,3 +6731,4 @@ if (typeof refreshDynamicManifest === "function") { refreshDynamicManifest(); se
 <!-- sk_ui3_bugs_fixed_done -->
 <!-- sk_deep_audit_fix_done -->
 <!-- sk_sync_no_clobber_done -->
+<!-- sk_ai_more_tools_done -->
