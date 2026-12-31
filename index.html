@@ -1446,6 +1446,83 @@ async function writeRemoteDb(dataObj, sha, cfgOverride) {
   } catch (eLock) {}
   return r.content.sha;
 }
+
+/* ===== 云端分片同步：书稿主体(core) 与 聊天记录(ai) 拆成两个文件分别传 =====
+   目的：写正文只传 core、聊天只传 ai，打开页面时没变的那片直接跳过下载。
+   兼容：云端还没有 data/state.json 时仍走老的整包 data/db.json，推完后自动建分片。 */
+const CLOUD_AI_KEYS = ['aiConversations', 'aiMessages'];
+function splitDbParts(d) {
+  const src = d || {};
+  const core = {}, ai = {};
+  for (const k of Object.keys(src)) { if (CLOUD_AI_KEYS.indexOf(k) === -1) core[k] = src[k]; }
+  for (const k of CLOUD_AI_KEYS) { const v = src[k]; ai[k] = Array.isArray(v) ? v : []; }
+  return { core, ai };
+}
+function joinDbParts(core, ai) {
+  const out = Object.assign({}, core || {});
+  for (const k of CLOUD_AI_KEYS) out[k] = (ai && Array.isArray(ai[k])) ? ai[k] : (out[k] || []);
+  return out;
+}
+function partFingerprint(part) {
+  try {
+    const s = JSON.stringify(part || {});
+    let h = 2166136261;
+    for (let i = 0; i < s.length; i++) { h ^= s.charCodeAt(i); h = Math.imul(h, 16777619); }
+    return (h >>> 0).toString(36) + '.' + s.length;
+  } catch (e) { return 'err.' + Date.now(); }
+}
+async function getRemotePartsState(cfg) {
+  const branch = cfg.branch || 'main';
+  try {
+    const r = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/state.json?ref=${encodeURIComponent(branch)}`, { timeout: 30000 }, cfg);
+    const j = JSON.parse(b64DecodeUtf8(r.content || '') || '{}');
+    if (!j || !j.parts || !j.parts.core || !j.parts.core.sha || !j.parts.ai || !j.parts.ai.sha) return null;
+    return { parts: j.parts, sha: r.sha };
+  } catch (e) {
+    if (e.status === 404) return null;
+    throw e;
+  }
+}
+async function fetchRemotePart(name, sha, cfg) {
+  const blob = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/git/blobs/${encodeURIComponent(sha)}`, { timeout: 200000 }, cfg);
+  return JSON.parse(b64DecodeUtf8((blob && blob.content) || ''));
+}
+async function putRemotePart(name, obj, sha, cfg) {
+  const branch = cfg.branch || 'main';
+  const doPut = async (s) => {
+    const body = { message: 'sync: ' + name + ' ' + new Date().toISOString().slice(11, 19), content: b64EncodeUtf8(JSON.stringify(obj)), branch };
+    if (s) body.sha = s;
+    const r = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/${name}.json`, { method: 'PUT', json: body, timeout: 200000 }, cfg);
+    return r.content.sha;
+  };
+  if (sha) return doPut(sha);
+  try { return await doPut(null); } catch (e) {
+    if (e && (e.status === 422 || e.status === 409)) {
+      let cur = null;
+      try { cur = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/${name}.json?ref=${encodeURIComponent(branch)}`, { timeout: 20000 }, cfg); } catch (e2) {}
+      if (cur && cur.sha) return doPut(cur.sha);
+    }
+    throw e;
+  }
+}
+async function putRemoteState(parts, stateSha, cfg) {
+  const branch = cfg.branch || 'main';
+  const doPut = async (s) => {
+    const body = { message: 'sync: state index ' + new Date().toISOString().slice(11, 19), content: b64EncodeUtf8(JSON.stringify({ v: 2, parts, updatedAt: now() })), branch };
+    if (s) body.sha = s;
+    const r = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/state.json`, { method: 'PUT', json: body, timeout: 30000 }, cfg);
+    return r.content.sha;
+  };
+  if (stateSha) return doPut(stateSha);
+  try { return await doPut(null); } catch (e) {
+    if (e && (e.status === 422 || e.status === 409)) {
+      let cur = null;
+      try { cur = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/state.json?ref=${encodeURIComponent(branch)}`, { timeout: 20000 }, cfg); } catch (e2) {}
+      if (cur && cur.sha) return doPut(cur.sha);
+    }
+    throw e;
+  }
+}
 function syncContentKey(obj) {
   try {
     const shallow = Object.assign({}, obj, { meta: Object.assign({}, (obj && obj.meta) || {}, { updatedAt: 0 }) });
@@ -1516,7 +1593,18 @@ async function performCloudSync(reason, manual) {
     setSyncStatusText('正在同步书稿…');
     if (typeof captureEditorToDB === 'function') captureEditorToDB();
 
-    let firstMeta = await getRemoteMeta(cfg0);
+    const partsState0 = await getRemotePartsState(cfg0).catch(() => null);
+
+    if (partsState0 && !syncDirty && reason !== 'manual' && reason !== 'force'
+      && partsState0.parts.core.sha === cfg0.lastCoreSha && partsState0.parts.ai.sha === cfg0.lastAiSha) {
+      cfg0.lastSyncAt = now();
+      saveSyncCfg(cfg0);
+      setSyncStatusText('云端已是最新 ' + fmtClock(cfg0.lastSyncAt));
+      syncSucceeded = true;
+      return true;
+    }
+
+    let firstMeta = partsState0 ? { exists: false, sha: null, inlineB64: '' } : await getRemoteMeta(cfg0);
 
     if (firstMeta.exists && !syncDirty && reason !== 'manual' && reason !== 'force' && firstMeta.sha === cfg0.lastSha) {
       cfg0.lastSyncAt = now();
@@ -1542,9 +1630,73 @@ async function performCloudSync(reason, manual) {
 
         const canSkipDownload = !useRemoteOnly && syncDirty && m.exists && m.sha === cfgNow.lastSha;
         if (m.exists && !canSkipDownload) {
-          setSyncStatusText(syncDirty ? '正在拉取云端改动并合并…（书稿约 1.3MB，网速慢时要等一会儿）' : '正在拉取云端最新书稿…（书稿约 1.3MB，网速慢时要等一会儿）');
+          setSyncStatusText(syncDirty ? '正在拉取云端改动并合并…（首次改版要下整包，之后就只传改动的那部分）' : '正在拉取云端最新书稿…（首次改版要下整包，之后就只传改动的那部分）');
           const full = await fetchRemoteByMeta(m, cfgNow);
           remoteData = full.data; remoteSha = full.sha;
+        }
+
+        // —— 分片模式：云端已有 state.json 时，core / ai 各自判断、各自传输 ——
+        let partsState = partsState0;
+        if (attempt > 0) partsState = await getRemotePartsState(cfgNow).catch(() => null);
+        if (partsState) {
+          const ps = partsState.parts;
+          const forceSync = reason === 'force';
+          const baseDbP = JSON.parse(JSON.stringify(db));
+          preserveLiveEditorInto(baseDbP);
+          const baseParts = splitDbParts(baseDbP);
+          const baseCoreFp = partFingerprint(baseParts.core);
+          const baseAiFp = partFingerprint(baseParts.ai);
+          const coreCloudChanged = !cfgNow.lastCoreSha || ps.core.sha !== cfgNow.lastCoreSha;
+          const aiCloudChanged = !cfgNow.lastAiSha || ps.ai.sha !== cfgNow.lastAiSha;
+          const firstPullP = !!(window.__USE_REMOTE_ON_FIRST_PULL__ || (!cfgNow.lastCoreSha && !cfgNow.lastAiSha && !cfgNow.lastSha && !(db.books || []).length));
+
+          let remoteCore = null, remoteAi = null;
+          if (coreCloudChanged || firstPullP) { setSyncStatusText('正在拉取云端书稿正文…（只下这部分，不再下整包）'); remoteCore = await fetchRemotePart('core', ps.core.sha, cfgNow); }
+          if (aiCloudChanged || firstPullP) { setSyncStatusText('正在拉取云端聊天记录…（只下这部分）'); remoteAi = await fetchRemotePart('ai', ps.ai.sha, cfgNow); }
+
+          const remoteFull = joinDbParts(remoteCore || baseParts.core, remoteAi || baseParts.ai);
+          const remoteParts = splitDbParts(remoteFull);
+          // 有基线就比指纹；没有基线（第一次升级到分片）就比"本机与云端是否真的一样"，一样就不白传
+          const coreLocalDirty = cfgNow.lastCoreKey ? (baseCoreFp !== cfgNow.lastCoreKey) : (baseCoreFp !== partFingerprint(remoteParts.core));
+          const aiLocalDirty = cfgNow.lastAiKey ? (baseAiFp !== cfgNow.lastAiKey) : (baseAiFp !== partFingerprint(remoteParts.ai));
+          const merged = firstPullP ? normalizeDB(JSON.parse(JSON.stringify(remoteFull))) : mergeDB(baseDbP, remoteFull);
+          if (firstPullP) { window.__USE_REMOTE_ON_FIRST_PULL__ = false; window.__RESET_UI_AFTER_MERGE__ = true; try { localStorage.setItem('jh_fresh_demo', '0'); } catch (e) {} }
+          const mergedParts = splitDbParts(merged);
+          const pushCore = !firstPullP && (forceSync || coreLocalDirty);
+          const pushAi = !firstPullP && (forceSync || aiLocalDirty);
+
+          if (!pushCore && !pushAi) {
+            commitMergedDbSafely(merged);
+            await flushIDBNow();
+            scheduleDiskSave();
+            cfgNow.lastCoreSha = ps.core.sha; cfgNow.lastAiSha = ps.ai.sha;
+            cfgNow.lastCoreKey = partFingerprint(splitDbParts(db).core); cfgNow.lastAiKey = partFingerprint(splitDbParts(db).ai);
+            cfgNow.lastSyncAt = now(); saveSyncCfg(cfgNow);
+            syncDirty = false;
+            finishUi('云端已同步 ' + fmtClock(cfgNow.lastSyncAt));
+            syncSucceeded = true; return true;
+          }
+
+          setSyncStatusText('正在上传到云端…（' + (pushCore && pushAi ? '书稿＋聊天' : (pushCore ? '只有书稿' : '只有聊天')) + '）');
+          let newCoreSha = ps.core.sha, newAiSha = ps.ai.sha;
+          if (pushCore) newCoreSha = await putRemotePart('core', mergedParts.core, ps.core.sha, cfgNow);
+          if (pushAi) newAiSha = await putRemotePart('ai', mergedParts.ai, ps.ai.sha, cfgNow);
+          await putRemoteState({
+            core: { sha: newCoreSha, size: JSON.stringify(mergedParts.core).length },
+            ai: { sha: newAiSha, size: JSON.stringify(mergedParts.ai).length }
+          }, partsState.sha, cfgNow);
+
+          const hadMoreP = commitMergedDbSafely(merged);
+          syncDirty = !!hadMoreP;
+          const nowParts = splitDbParts(db);
+          cfgNow.lastCoreSha = newCoreSha; cfgNow.lastAiSha = newAiSha;
+          cfgNow.lastCoreKey = partFingerprint(nowParts.core); cfgNow.lastAiKey = partFingerprint(nowParts.ai);
+          cfgNow.lastSyncAt = now(); saveSyncCfg(cfgNow);
+          await flushIDBNow();
+          scheduleDiskSave();
+          if (syncDirty && typeof scheduleCloudSync === 'function') scheduleCloudSync('sync_delta_push');
+          finishUi(syncDirty ? ('已同步，刚输入的新内容随后补传 ' + fmtClock(cfgNow.lastSyncAt)) : ('云端已同步 ' + fmtClock(cfgNow.lastSyncAt)));
+          syncSucceeded = true; return true;
         }
 
         const baseDb = JSON.parse(JSON.stringify(db));
@@ -1571,6 +1723,18 @@ async function performCloudSync(reason, manual) {
           if (contentDiffers) { merged.meta = merged.meta || {}; merged.meta.updatedAt = Math.max(merged.meta.updatedAt || 0, now()); }
           setSyncStatusText('正在上传书稿到云端…');
           const newSha = await writeRemoteDb(merged, remoteSha, cfgNow);
+          // 迁移：把整库拆成 core / ai 两片并写索引，之后每次只传变动的那片，不再传整包
+          try {
+            const mpMig = splitDbParts(merged);
+            const cShaMig = await putRemotePart('core', mpMig.core, null, cfgNow);
+            const aShaMig = await putRemotePart('ai', mpMig.ai, null, cfgNow);
+            await putRemoteState({
+              core: { sha: cShaMig, size: JSON.stringify(mpMig.core).length },
+              ai: { sha: aShaMig, size: JSON.stringify(mpMig.ai).length }
+            }, null, cfgNow);
+            cfgNow.lastCoreSha = cShaMig; cfgNow.lastAiSha = aShaMig;
+            cfgNow.lastCoreKey = partFingerprint(mpMig.core); cfgNow.lastAiKey = partFingerprint(mpMig.ai);
+          } catch (eMig) {}
           const hadMore = commitMergedDbSafely(merged);
           syncDirty = !!hadMore;
           cfgNow.lastSha = newSha; cfgNow.lastKey = dbFingerprint(merged); cfgNow.lastSyncAt = now(); saveSyncCfg(cfgNow);
