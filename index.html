@@ -5620,11 +5620,12 @@ function renderAiMessagesList() {
     </div>`;
   }
   const priceIn = Number(db.settings.aiPriceIn || 0), priceOut = Number(db.settings.aiPriceOut || 0);
-  const lastMsgId = msgs.length ? msgs[msgs.length - 1].id : '';
+  let lastReasonId = '';
+  for (let i = msgs.length - 1; i >= 0; i--) { if (msgs[i] && msgs[i].reasoning) { lastReasonId = msgs[i].id; break; } }
   for (const m of msgs) {
     const isUser = m.role === 'user';
     const canParse = isUser && m.content.length > 60 && (/第[0-9零一二三四五六七八九十百千万]+\s*章/.test(m.content) || m.content.split('\n').length > 6);
-    const reasonOpen = (m.id === lastMsgId && m.reasoning) ? ' open' : '';
+    const reasonOpen = (m.id && m.id === lastReasonId) ? ' open' : '';
     let inner = (m.reasoning ? `<details class="reason-box"${reasonOpen}><summary>🧠 思考过程${m.reasoningSeconds ? '（用时约 ' + m.reasoningSeconds + ' 秒）' : ''}</summary><div class="reason-body">${esc(m.reasoning)}</div></details>` : '') + `<div style="white-space:pre-wrap">${esc(m.content)}</div>`;
     if (m.toolTrace && m.toolTrace.length) {
       inner += `<details class="mt8" style="font-size:11px;color:var(--muted)"><summary style="cursor:pointer">🔧 本次实际执行动作记录（${m.toolTrace.length} 步，点看明细）</summary><div style="margin-top:4px;padding:6px 8px;background:var(--panel-bg);border-radius:6px;line-height:1.7">${m.toolTrace.map(t => `<div>• ${esc(t)}</div>`).join('')}</div></details>`;
