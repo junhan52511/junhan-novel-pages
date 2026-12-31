@@ -382,17 +382,35 @@ function scheduleDiskSave() {
   clearTimeout(diskSaveTimer);
   diskSaveTimer = setTimeout(() => { flushDiskSave().catch(() => {}); }, 900);
 }
-async function flushDiskSave() {
-  if (!isLocalServerMode() || !db) return;
-  try {
-    const r = await fetch('/api/local/db', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(db) });
-    if (r.ok) { lastDiskSaveAt = now(); }
-  } catch (e) {}
+let diskSaveChain = Promise.resolve();
+function flushDiskSave() {
+  if (!isLocalServerMode() || !db) return Promise.resolve();
+  const run = diskSaveChain.then(async () => {
+    try {
+      if (!db) return;
+      const r = await fetch('/api/local/db', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(db) });
+      if (r.ok) { lastDiskSaveAt = now(); }
+    } catch (e) {}
+  });
+  diskSaveChain = run.catch(() => {});
+  return run;
+}
+function buildCleanDbCopy(forTimemachineSnap) {
+  const cleanCopy = JSON.parse(JSON.stringify(db));
+  cleanCopy.snapshots = [];
+  if (forTimemachineSnap) { cleanCopy.aiMessages = []; cleanCopy.aiConversations = []; cleanCopy.skills = []; }
+  return cleanCopy;
+}
+function pruneSnapshotsList(list) {
+  const arr = (Array.isArray(list) ? list : []).filter(s => s && !(s.deleted && s.kind === 'full'));
+  const fulls = arr.filter(s => s.kind === 'full' && !s.deleted).sort((x, y) => ((y.time || 0) - (x.time || 0)) || String(y.id || '').localeCompare(String(x.id || '')));
+  const keepIds = new Set(fulls.slice(0, 6).map(s => s.id));
+  return arr.filter(s => s.kind !== 'full' || (keepIds.has(s.id) && !s.deleted));
 }
 async function writeDiskSnapshot(label) {
   if (!isLocalServerMode() || !db) return null;
   try {
-    const r = await fetch('/api/local/snapshot', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: label || '手动快照', data: { label: label || '手动快照', time: now(), db } }) });
+    const r = await fetch('/api/local/snapshot', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name: label || '手动快照', data: { label: label || '手动快照', time: now(), db: buildCleanDbCopy(false) } }) });
     const j = await r.json(); return j.file || null;
   } catch (e) { return null; }
 }
@@ -417,6 +435,7 @@ function normalizeDB(d) {
   d.settings.lock = d.settings.lock || JSON.parse(JSON.stringify(INITIAL_LOCK));
   d.settings.lockMeta = d.settings.lockMeta || {};
   d.settings.lockMeta.updatedAt = d.settings.lockMeta.updatedAt || now();
+  d.snapshots = pruneSnapshotsList(d.snapshots);
   return d;
 }
 
@@ -447,12 +466,16 @@ function mergeDB(local, remote) {
   // 每日字数取较大值（避免多端合并丢字数）
   out.dailyStats = {};
   for (const k of new Set([...Object.keys(a.dailyStats), ...Object.keys(b.dailyStats)])) out.dailyStats[k] = Math.max(a.dailyStats[k] || 0, b.dailyStats[k] || 0);
-  // 设置取锁元数据与 settingUpdatedAt 较新的一方，但保留 AI Key 密文同步
-  const lu = a.settings.lockMeta.updatedAt || 0, ru = b.settings.lockMeta.updatedAt || 0;
-  const pref = ru > lu ? b.settings : a.settings;
+  // 接口/外观等设置按 aiSettingsUpdatedAt（缺省回退 lockMeta）选新的一方；口令哈希与锁元数据只按 lockMeta.updatedAt 选，互不污染
+  const lu = (a.settings.lockMeta && a.settings.lockMeta.updatedAt) || 0, ru = (b.settings.lockMeta && b.settings.lockMeta.updatedAt) || 0;
+  const lai = a.settings.aiSettingsUpdatedAt || lu, rai = b.settings.aiSettingsUpdatedAt || ru;
+  const pref = rai > lai ? b.settings : a.settings;
   out.settings = Object.assign({}, DEFAULT_THEME_SETTINGS, JSON.parse(JSON.stringify(pref)));
   out.settings.lock = JSON.parse(JSON.stringify((ru >= lu ? b : a).settings.lock));
+  out.settings.lockMeta = JSON.parse(JSON.stringify((ru >= lu ? b : a).settings.lockMeta || { updatedAt: (ru >= lu ? ru : lu) }));
+  out.settings.aiSettingsUpdatedAt = Math.max(lai, rai);
   if (!out.settings.aiKeyEnc) out.settings.aiKeyEnc = a.settings.aiKeyEnc || b.settings.aiKeyEnc || '';
+  out.snapshots = pruneSnapshotsList(out.snapshots);
   out.meta = { updatedAt: Math.max(a.meta.updatedAt || 0, b.meta.updatedAt || 0) };
   return out;
 }
@@ -547,12 +570,11 @@ async function createSnapshotForChapter(ch, kindLabel) {
   }
 }
 async function createFullBackupSnapshot(label) {
-  const cleanCopy = JSON.parse(JSON.stringify(db));
-  cleanCopy.snapshots = [];
-  const snap = { id: uid(), bookId: state.activeBookId || '', chapterId: '', kind: 'full', label: label || '全库快照', time: now(), title: label || '全库快照', content: '', extraJson: JSON.stringify(cleanCopy), updatedAt: now(), createdAt: now(), deleted: false };
+  const cleanCopy = buildCleanDbCopy(true);
+  const tNow = now();
+  const snap = { id: uid(), bookId: state.activeBookId || '', chapterId: '', kind: 'full', label: label || '全库快照', time: tNow, title: label || '全库快照', content: '', extraJson: JSON.stringify(cleanCopy), updatedAt: tNow, createdAt: tNow, deleted: false };
   db.snapshots.unshift(snap);
-  const fulls = db.snapshots.filter(s => !s.deleted && s.kind === 'full');
-  if (fulls.length > 10) { fulls.sort((a, b) => b.time - a.time); for (const f of fulls.slice(10)) { f.deleted = true; f.updatedAt = now(); } }
+  db.snapshots = pruneSnapshotsList(db.snapshots);
   return snap;
 }
 
@@ -4681,6 +4703,8 @@ function renderRightbar() {
   const savedSelEnd = prevAiTa ? prevAiTa.selectionEnd : savedAiDraft.length;
   const wasAiFocused = !!(prevAiTa && document.activeElement === prevAiTa);
   ui.aiDraft = savedAiDraft;
+  const prevMsgsBox = el.querySelector('#ai-msgs');
+  const savedMsgsTop = prevMsgsBox ? prevMsgsBox.scrollTop : 0;
   const tabs = [['ai','🤖 AI'],['outline','📖 大纲'],['stats','⏱ 统计'],['proof','✅ 校对'],['tools','🧰 工具']];
   el.innerHTML = `<div class="right-tabs">${tabs.map(([k, l]) => `<button class="right-tab ${ui.rightTab === k ? 'active' : ''}" data-rt="${k}">${l}</button>`).join('')}</div>
     <div class="right-body" id="right-body"></div>`;
@@ -4694,6 +4718,8 @@ function renderRightbar() {
   if (ui.rightTab === 'ai') {
     const ta = document.getElementById('ai-input');
     if (ta) { ta.value = savedAiDraft; try { ta.setSelectionRange(Math.min(savedSelStart, savedAiDraft.length), Math.min(savedSelEnd, savedAiDraft.length)); } catch (e) {} if (wasAiFocused) { try { ta.focus({ preventScroll: true }); } catch (e) { ta.focus(); } } }
+    const nb = document.getElementById('ai-msgs');
+    if (nb && prevMsgsBox && ui.aiStickBottom === false) boxProgScroll(nb, savedMsgsTop);
   }
 }
 function renderAiPanel(container) {
@@ -5256,9 +5282,9 @@ function renderAll() {
 function refreshAfterExternalSync() {
   if (!db || locked) return;
   sanitizeActiveSelection();
-  const ta = document.getElementById('ch-content-inp');
-  const aiTa = document.getElementById('ai-input');
-  const editingHere = (ta && document.activeElement === ta) || (aiTa && document.activeElement === aiTa);
+  const actEl = document.activeElement;
+  const editingText = !!(actEl && (actEl.tagName === 'TEXTAREA' || (actEl.tagName === 'INPUT' && !/^(button|checkbox|radio|range|color|file)$/i.test(actEl.type || '')) || actEl.isContentEditable));
+  const editingHere = editingText;
   const modalOpen = (typeof modalStack !== 'undefined' && modalStack.length > 0);
   if (editingHere || modalOpen) {
     // 正在写正文、AI 框打字或在弹窗改配置：绝不整页重绘打断输入或关闭弹窗
@@ -5914,7 +5940,9 @@ function renderTimemachinePage(area) {
   if (rsFull) rsFull.onclick = () => confirmDialog('恢复整库备份（重要）', '恢复会用当时保存的数据替换当前库里的所有内容（当前内容会先自动备份一份快照，可再次恢复回来）。\n\n确定继续吗？', async () => {
     await createFullBackupSnapshot('整库恢复前自动备份');
     const restored = JSON.parse(sel.extraJson);
+    const keepMsgs = db.aiMessages, keepConvs = db.aiConversations, keepSkills = db.skills;
     db = normalizeDB(restored);
+    db.aiMessages = keepMsgs; db.aiConversations = keepConvs; db.skills = keepSkills;
     persistNow('restore_full'); await flushDiskSave(); renderAll(); toast('整库已恢复到所选时间点', 'ok');
   }, true);
   const rsCh = area.querySelector('#tm-restore-ch');
@@ -6253,7 +6281,7 @@ async function saveAiForm(body) {
   db.settings.aiPriceOut = Number(body.querySelector('#ai-f-pout').value) || 0;
   const newKey = body.querySelector('#ai-f-key').value.trim();
   if (newKey) await saveAiKeyEverywhere(newKey);
-  if (!db.settings.lockMeta) db.settings.lockMeta = {}; db.settings.lockMeta.updatedAt = now(); touchMeta(); await persistNow('ai_cfg'); await flushDiskSave();
+  db.settings.aiSettingsUpdatedAt = now(); touchMeta(); await persistNow('ai_cfg'); await flushDiskSave();
 }
 async function testAiConnection(body) {
   const resBox = body.querySelector('#ai-test-result');
@@ -6301,7 +6329,7 @@ function renderSettingsPage(area) {
     s.fontSize = Math.min(28, Math.max(14, Number(area.querySelector('#ap-size').value) || 18));
     s.lineHeight = Math.min(3, Math.max(1.3, Number(area.querySelector('#ap-lh').value) || 1.95));
     s.pageWidth = Number(area.querySelector('#ap-pw').value) || 840; s.dailyGoal = Number(area.querySelector('#ap-goal').value) || 4000;
-    applyTheme(); touchMeta(); persistNow('appearance'); toast('外观已应用', 'ok');
+    s.aiSettingsUpdatedAt = now(); applyTheme(); touchMeta(); persistNow('appearance'); toast('外观已应用', 'ok');
   };
 }
 
@@ -6453,13 +6481,15 @@ window.addEventListener('unhandledrejection', ev => { window.__JH_ERRORS__.push(
 
 async function boot() {
   document.title = APP_NAME;
-  let loaded = null, fromDisk = false;
+  let loaded = null, fromDisk = false, serverDbExisted = false;
   if (isLocalServerMode()) {
     try {
       const r = await fetch('/api/local/db', { cache: 'no-store' });
       const j = await r.json();
+      if (j && j.ok && j.exists) serverDbExisted = true;
       if (j && j.ok && j.exists && j.data) { loaded = j.data; fromDisk = true; }
     } catch (e) {}
+    if (!loaded) { try { const idbLocal = await idbGet('db'); if (idbLocal && Array.isArray(idbLocal.books) && idbLocal.books.length) loaded = idbLocal; } catch (e) {} }
   }
   if (!loaded && !isLocalServerMode()) { try { loaded = await idbGet('db'); } catch (e) { loaded = null; } }
   if (loaded && (!Array.isArray(loaded.books) || !loaded.books.length)) loaded = null;
@@ -6469,7 +6499,7 @@ async function boot() {
   applyHashPackIfAny();
   window.addEventListener('hashchange', () => applyHashPackIfAny());
   touchMetaIfEmpty();
-  if (!fromDisk && isLocalServerMode()) { await flushDiskSave(); }
+  if (!fromDisk && isLocalServerMode() && !serverDbExisted) { await flushDiskSave(); }
   if (!loaded) { await flushIDBNow(); }
   activeBook(); applyTheme(); renderShell();
 
@@ -6514,3 +6544,4 @@ if (typeof refreshDynamicManifest === "function") { refreshDynamicManifest(); se
 <!-- sk_ai_settings_retry_done -->
 <!-- sk_deep_think_toggle_done -->
 <!-- sk_ui3_bugs_fixed_done -->
+<!-- sk_deep_audit_fix_done -->
