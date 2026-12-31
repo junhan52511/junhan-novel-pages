@@ -282,7 +282,7 @@ mark { background: #ffe08a; color: #222; border-radius: 2px; padding: 0 1px; }
 const APP_NAME = '俊晗小说工作台';
 const APP_VER = '1.0.0';
 const INITIAL_LOCK = {"salt":"690b783264da01cbca66fc27c4fb299e","enabled":true,"hash":"fe2b4cde9432b4a4dbbabb1f1d013d86c6949fd3c763f8eb1d579a02ef851c13"};
-const COLLECTIONS = ['books','volumes','chapters','foreshadows','characters','worldItems','notes','typoCustom','sensitiveWords','ignoreWords','quickPhrases','snapshots','aiConversations','aiMessages','skills','styleRules','styleSamples'];
+const COLLECTIONS = ['books','volumes','chapters','foreshadows','characters','worldItems','notes','typoCustom','sensitiveWords','ignoreWords','quickPhrases','snapshots','aiConversations','aiMessages','skills','styleRules','styleSamples','customWidgets'];
 
 function uid() { return 'id_' + Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 9); }
 function now() { return Date.now(); }
@@ -2448,7 +2448,7 @@ function openSkillMountModal() {
   const all = getAllSkills(true).filter(s => s.enabled !== false);
   const pins = new Set(getPinnedSkillIds());
   const body = `<div style="max-height:55vh;overflow:auto">
-    <p class="muted" style="font-size:12px;line-height:1.7;margin-top:0">勾选的技能属于<b>本设备手动挂载</b>：每次发问都会把技能正文直接带给 AI（省得模型再判断一次）。<br>不勾选也没关系——只要技能处于「启用」状态，AI 看到任务匹配时也会自己调 <code>use_skill</code> 读取。</p>
+    <p class="muted" style="font-size:12px;line-height:1.7;margin-top:0">勾选的技能<b>只在你下一次发送时生效，发完自动取消</b>（不会一直挂着吃 token）。<br>不勾选也没关系——只要技能处于「启用」状态，AI 看到任务匹配时会自己调 <code>use_skill</code> 读取。</p>
     ${all.length ? all.map(s => `<label class="action-row" style="cursor:pointer"><input type="checkbox" class="sk-pin-chk" value="${s.id}" ${pins.has(s.id) ? 'checked' : ''} style="margin-top:4px"><div style="flex:1"><div><b>${esc(s.name)}</b></div><div class="muted" style="font-size:11.5px">${esc(s.description || '')}</div></div></label>`).join('') : '<div class="muted" style="padding:14px">还没有启用的技能。去技能库新建或导入一个 SKILL.md 吧。</div>'}
   </div>`;
   showModal({
@@ -2459,7 +2459,7 @@ function openSkillMountModal() {
         text: '确定', primary: true, onClick: () => {
           const sel = Array.from(document.querySelectorAll('.sk-pin-chk:checked')).map(c => c.value);
           setPinnedSkillIds(sel);
-          toast(sel.length ? `已手动挂载 ${sel.length} 个技能到后续对话` : '已取消全部手动挂载', 'ok');
+          toast(sel.length ? `已挂载 ${sel.length} 个技能（下一次发送生效，发完自动取消）` : '已取消全部手动挂载', 'ok');
           renderRightbar();
         }
       }
@@ -2492,7 +2492,7 @@ function renderSkillsPage(area) {
     <div class="card mb12" style="font-size:12.5px;line-height:1.8;background:var(--panel-bg)">
       <b>三种用法（可同时用）：</b>
       ① <b>AI 自己按需装</b>：所有「已启用」技能的名字+一句话描述会自动发给 AI，任务对口时它先调 <code>use_skill</code> 读全文再动手（推荐，省 token）。<br>
-      ② <b>手动挂载本轮</b>：点技能卡上的「挂载本轮」，后续发问直接把正文塞给 AI（在右侧 AI 面板上方也能看到和摘掉已挂载标签）。<br>
+      ② <b>挂载本轮</b>：点技能卡上的「挂载本轮」，下一次发送会把正文直接带给 AI，<b>发完自动取消</b>（在右侧 AI 面板上方也能看到和摘掉已挂载标签）。<br>
       ③ <b>带参考资料</b>：技能的案例库、词表放在「参考资料」里，平时不占上下文，AI 需要时通过 <code>use_skill</code> 单独拉取。<br>
       <span class="muted">从网上下载到的是压缩包时：先解压，在解压文件夹里选里面的 <code>SKILL.md</code> 导入；如果还有附带的 references 参考文档，打开「编辑」把内容贴进「参考资料」即可。技能正文里写的代码或脚本不会被运行。</span>
     </div>
@@ -4381,7 +4381,19 @@ function compactToolArgsHint() {
   return AI_TOOL_SCHEMAS.filter(s => s.function).map(s => s.function.name + ' 参数=' + JSON.stringify(stripSchemaDescriptions(s.function.parameters))).join('\n');
 }
 
-function buildContextBlockForAI() {
+function buildContextBlockForAI(slim) {
+  // slim = true：同一轮对话的后续 API 调用只带极简状态。
+  // 明细（正文/大纲/人物/技能全文）在首轮已给过，后面每轮重发一遍纯属烧钱，需要时让模型调工具读。
+  if (slim) {
+    const chS = currentChapter();
+    const bS = activeBook();
+    const bits = [];
+    if (bS) bits.push(`《${bS.title}》（书ID ${bS.id}）`);
+    if (chS) bits.push(`当前章《${chS.title}》（章ID ${chS.id}，正文 ${(chS.content || '').length} 字）`);
+    const fsS = bS ? visibleItems(db.foreshadows).filter(f => f.bookId === bS.id && f.status !== 'resolved').slice(0, 8) : [];
+    if (fsS.length) bits.push('未回收伏笔：' + fsS.map(f => String(f.content || '').slice(0, 20)).join('；'));
+    return (bits.join('｜') || '（无当前书籍）') + '\n（本轮为精简状态：书籍设定、当前章正文、大纲、人物卡、技能规范等明细已在本次对话首轮完整给出。需要重新核对请直接调用 get_chapter_content / get_characters_list / get_outline 等读取工具取真实数据，不要凭记忆编造。）';
+  }
   const parts = [];
   const ch = currentChapter();
   const b = activeBook();
@@ -4419,6 +4431,14 @@ function buildContextBlockForAI() {
   if (typeof styleRulesBlock === 'function') { const sb = styleRulesBlock(); if (sb) parts.push(sb); }
   if (typeof buildSkillContextBlock === 'function') { const skBlock = buildSkillContextBlock(); if (skBlock) parts.push(skBlock); }
   return parts.join('\n\n');
+}
+
+function msgsForRound(msgs, round, ctxIdx, ctxSlim) {
+  // 同一轮工具循环里，首轮给全量上下文，之后只给精简状态，避免每轮重发整章正文与技能全文
+  if (round <= 0 || ctxIdx < 0 || !ctxSlim) return msgs;
+  const out = msgs.slice();
+  out[ctxIdx] = { role: 'system', content: '以下是当前工作台的相关上下文（本轮只给精简状态，明细已在本次对话首轮给出；需要正文/大纲/人物请调用读取工具）：\n\n' + ctxSlim };
+  return out;
 }
 
 function ensureAiConversation() {
@@ -4704,9 +4724,12 @@ async function sendAiMessage(rawText, presetMode) {
   let totalReasoningSec = 0;
   try {
     const ctxBlock = buildContextBlockForAI();
+    const ctxSlim = buildContextBlockForAI(true);
+    try { if (getPinnedSkillIds().length) setPinnedSkillIds([]); } catch (e) {}  // 手动挂载只在这一次发送生效，发完自动取消
     const history = assembleAiHistory(conv, userMsg.id);
     const apiMsgs = [{ role: 'system', content: AI_SYSTEM_PROMPT }];
-    if (ctxBlock) apiMsgs.push({ role: 'system', content: '以下是当前工作台的相关上下文（随身 Story Bible 与界面状态，供参考；需要更多信息时可调用读取工具）：\n\n' + ctxBlock });
+    let ctxIdx = -1;
+    if (ctxBlock) { ctxIdx = apiMsgs.length; apiMsgs.push({ role: 'system', content: '以下是当前工作台的相关上下文（随身 Story Bible 与界面状态，供参考；需要更多信息时可调用读取工具）：\n\n' + ctxBlock }); }
     for (const hm of history) apiMsgs.push(hm);
     apiMsgs.push({ role: 'user', content: text });
 
@@ -4800,7 +4823,7 @@ async function sendAiMessage(rawText, presetMode) {
         }
         paintLive(false);
       };
-      const resp = await callLLMOnce(apiMsgs, true, controller.signal, onStreamDelta);
+      const resp = await callLLMOnce(msgsForRound(apiMsgs, round, ctxIdx, ctxSlim), true, controller.signal, onStreamDelta);
       if (currentLive) {
         currentLive.content = (resp.choices[0].message.content || currentLive.content || '');
         const roundRc = String(resp.choices[0].message.reasoning_content || currentLive.reasoning || '').trim();
@@ -4835,7 +4858,8 @@ async function sendAiMessage(rawText, presetMode) {
             if (out.resultObj && out.resultObj.ok && ['switch_book', 'open_chapter', 'open_workbench_view'].indexOf(fnName) !== -1) navSuccessCount++;
           }
           roundProgress += out.progress;
-          apiMsgs.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(out.resultObj).slice(0, 24000) });
+          const toolCap = (fnName === 'use_skill') ? 9000 : 24000;
+          apiMsgs.push({ role: 'tool', tool_call_id: tc.id, content: JSON.stringify(out.resultObj).slice(0, toolCap) });
           renderAiStatusOnly();
         }
         if (roundProgress === 0) {
@@ -5617,7 +5641,7 @@ function renderRightbar() {
   ui.aiDraft = savedAiDraft;
   const prevMsgsBox = el.querySelector('#ai-msgs');
   const savedMsgsTop = prevMsgsBox ? prevMsgsBox.scrollTop : 0;
-  const tabs = [['ai','🤖 AI'],['outline','📖 大纲'],['stats','⏱ 统计'],['proof','✅ 校对'],['tools','🧰 工具']];
+  const tabs = [['ai','🤖 AI'],['outline','📖 大纲'],['stats','⏱ 统计'],['proof','✅ 校对'],['tools','🧰 工具'],['widgets','📌 控件']];
   el.innerHTML = `<div class="right-tabs">${tabs.map(([k, l]) => `<button class="right-tab ${ui.rightTab === k ? 'active' : ''}" data-rt="${k}">${l}</button>`).join('')}</div>
     <div class="right-body" id="right-body"></div>`;
   el.querySelectorAll('[data-rt]').forEach(btn => btn.onclick = () => { ui.rightTab = btn.dataset.rt; saveUiLocal(); renderRightbar(); });
@@ -5626,6 +5650,7 @@ function renderRightbar() {
   else if (ui.rightTab === 'outline') renderOutlinePanel(body);
   else if (ui.rightTab === 'stats') renderStatsPanel(body);
   else if (ui.rightTab === 'proof') renderProofPanel(body);
+  else if (ui.rightTab === 'widgets') renderWidgetsPanel(body);
   else renderToolsPanel(body);
   if (ui.rightTab === 'ai') {
     const ta = document.getElementById('ai-input');
@@ -6093,6 +6118,134 @@ function showProofPreviewModal(ch) {
       { text: '关闭预览' }
     ]
   });
+}
+
+/* ================= 自定义控件区：AI 写的小工具，iframe 沙盒运行，只读数据，不会改动主程序 ================= */
+const WIDGET_BOOT = '<' + 'script>(function(){window.jh={get:function(){parent.postMessage({__jh:"get"},"*");},toast:function(t){parent.postMessage({__jh:"toast",text:String(t||"")},"*");},onData:function(cb){window.addEventListener("message",function(e){if(e.data&&e.data.__jh==="data")cb(e.data.payload);});}};})();<' + '/script>';
+
+function widgetDataSnapshot() {
+  const b = activeBook(); const ch = currentChapter();
+  const chs = b ? orderedChapters(b.id).filter(c => !c.deleted) : [];
+  const cnt = s => String(s || '').replace(/\s/g, '').length;
+  let today = 0;
+  try { today = (db.dailyStats && db.dailyStats[fmtDayKey()]) || 0; } catch (e) { today = 0; }
+  return {
+    book: b ? { id: b.id, title: b.title, genre: b.genre || '', desc: b.desc || '' } : null,
+    chapter: ch ? { id: ch.id, title: ch.title, words: cnt(ch.content) } : null,
+    chapters: chs.map((c, i) => ({ index: i + 1, id: c.id, title: c.title, status: c.status || '', words: cnt(c.content) })),
+    totalWords: chs.reduce((n, c) => n + cnt(c.content), 0),
+    todayWords: today
+  };
+}
+function widgetFrameHtml(w) {
+  return '<!doctype html><html><head><meta charset="utf-8"><style>body{margin:8px;font-family:system-ui,-apple-system,"Microsoft YaHei",sans-serif;font-size:13px;color:#2b2b2b;line-height:1.6}button{font:inherit;padding:4px 10px;border:1px solid #ccc;border-radius:6px;background:#fff;cursor:pointer}button:hover{background:#f3f3f3}table{border-collapse:collapse;width:100%}td,th{border-bottom:1px solid #eee;padding:3px 6px;text-align:left}</style></head><body>' + (w.html || '') + WIDGET_BOOT + '</body></html>';
+}
+function ensureWidgetBridge() {
+  if (window.__jhWidgetBridge) return;
+  window.__jhWidgetBridge = true;
+  window.addEventListener('message', (e) => {
+    const d = e.data || {};
+    let snap = null;
+    try { snap = widgetDataSnapshot(); } catch (err) {}
+    if (d.__jh === 'get') { try { e.source.postMessage({ __jh: 'data', payload: snap }, '*'); } catch (err) {} }
+    else if (d.__jh === 'toast') { try { toast(String(d.text || '').slice(0, 300), 'ok'); } catch (err) {} }
+  });
+}
+function renderWidgetsPanel(body) {
+  if (!db.customWidgets) db.customWidgets = [];
+  ensureWidgetBridge();
+  const list = visibleItems(db.customWidgets);
+  body.innerHTML = `
+    <div style="font-size:12px;line-height:1.75;color:#666;margin-bottom:10px">用一句话说想要什么，AI 会写成一个独立小控件挂在这里。它<b>只能读书稿数据、弹提示</b>，改不了主程序；不喜欢直接删掉。</div>
+    <textarea class="input" id="wg-prompt" rows="3" placeholder="例：做一个按钮，点了就按字数从多到少列出这本书所有章节"></textarea>
+    <div style="display:flex;gap:8px;margin:8px 0 4px">
+      <button class="tool-btn primary" id="wg-gen" style="flex:1">让 AI 做这个控件</button>
+      <button class="tool-btn" id="wg-blank">手写 HTML</button>
+    </div>
+    <div id="wg-hint" class="muted" style="font-size:11.5px;margin-bottom:12px"></div>
+    <div id="wg-list">${list.length ? list.map(w => `
+      <div class="card" style="margin-bottom:12px;padding:10px">
+        <div style="display:flex;align-items:center;gap:8px;margin-bottom:6px">
+          <b style="flex:1;font-size:13px">${esc(w.name || '未命名控件')}</b>
+          <button class="tool-btn" data-wg-reload="${w.id}" style="font-size:11px">刷新</button>
+          <button class="tool-btn" data-wg-edit="${w.id}" style="font-size:11px">看代码</button>
+          <button class="tool-btn" data-wg-del="${w.id}" style="font-size:11px;color:#b03a2e">删除</button>
+        </div>
+        <div class="muted" style="font-size:11.5px;margin-bottom:6px">${esc(w.desc || '')}</div>
+        <iframe data-wg-frame="${w.id}" sandbox="allow-scripts" style="width:100%;height:200px;border:1px solid #eee;border-radius:8px;background:#fff"></iframe>
+      </div>`).join('') : '<div class="muted" style="padding:8px 0;font-size:12px">还没有控件。</div>'}
+    </div>`;
+  const paintFrames = () => {
+    body.querySelectorAll('[data-wg-frame]').forEach(f => {
+      const w = list.find(x => x.id === f.dataset.wgFrame);
+      if (w) f.srcdoc = widgetFrameHtml(w);
+    });
+  };
+  paintFrames();
+  body.querySelectorAll('[data-wg-reload]').forEach(b => b.onclick = () => { const f = body.querySelector(`[data-wg-frame="${b.dataset.wgReload}"]`); const w = list.find(x => x.id === b.dataset.wgReload); if (f && w) f.srcdoc = widgetFrameHtml(w); });
+  body.querySelectorAll('[data-wg-del]').forEach(b => b.onclick = () => {
+    const w = db.customWidgets.find(x => x.id === b.dataset.wgDel); if (!w) return;
+    showModal({ title: '删除控件', body: `<div style="line-height:1.7">确定删除「${esc(w.name || '未命名控件')}」？</div>`, buttons: [
+      { text: '取消' }, { text: '删除', danger: true, onClick: () => { w.deleted = true; w.updatedAt = now(); touchMeta(); persistNow('widget_del').catch(function(){}); renderRightbar(); return true; } }
+    ] });
+  });
+  body.querySelectorAll('[data-wg-edit]').forEach(b => b.onclick = () => {
+    const w = db.customWidgets.find(x => x.id === b.dataset.wgEdit); if (!w) return;
+    showModal({ title: '控件代码：' + esc(w.name || ''), body: `<div style="margin-bottom:8px"><input class="input" id="wg-edit-name" value="${esc(w.name || '')}"></div><textarea class="input" id="wg-edit-html" rows="14" style="font-family:ui-monospace,Consolas,monospace;font-size:12px">${esc(w.html || '')}</textarea>`, buttons: [
+      { text: '取消' }, { text: '保存', primary: true, onClick: () => {
+        const nm = (document.getElementById('wg-edit-name').value || '').trim();
+        const ht = document.getElementById('wg-edit-html').value || '';
+        if (!ht.trim()) { toast('代码不能为空', 'err'); return false; }
+        w.name = nm || w.name; w.html = ht; w.updatedAt = now(); touchMeta(); persistNow('widget_edit').catch(function(){}); renderRightbar(); toast('已保存', 'ok'); return true;
+      } }
+    ] });
+  });
+  body.querySelector('#wg-blank').onclick = () => {
+    showModal({ title: '手动写一个控件', body: `<div style="margin-bottom:8px"><input class="input" id="wg-new-name" placeholder="控件名称"></div><textarea class="input" id="wg-new-html" rows="14" style="font-family:ui-monospace,Consolas,monospace;font-size:12px" placeholder="<div>你好</div>"></textarea><div class="muted" style="font-size:11.5px;margin-top:6px">可用接口：<code>jh.get()</code> 取数据；<code>jh.onData(cb)</code> 收数据；<code>jh.toast('提示')</code>。</div>`, buttons: [
+      { text: '取消' }, { text: '保存', primary: true, onClick: () => {
+        const nm = (document.getElementById('wg-new-name').value || '').trim();
+        const ht = document.getElementById('wg-new-html').value || '';
+        if (!ht.trim()) { toast('代码不能为空', 'err'); return false; }
+        db.customWidgets.push({ id: uid(), name: nm || '自定义控件', desc: '手写', html: ht, createdAt: now(), updatedAt: now(), deleted: false });
+        touchMeta(); persistNow('widget_add').catch(function(){}); renderRightbar(); toast('已添加', 'ok'); return true;
+      } }
+    ] });
+  };
+  body.querySelector('#wg-gen').onclick = async () => {
+    const req = (body.querySelector('#wg-prompt').value || '').trim();
+    if (!req) { toast('先写一句你想要什么功能', 'err'); return; }
+    const hint = body.querySelector('#wg-hint');
+    const btn = body.querySelector('#wg-gen');
+    btn.disabled = true; btn.textContent = 'AI 正在写…';
+    if (hint) hint.textContent = '正在生成控件代码，一般十几秒…';
+    try {
+      const sys = [
+        '你是给「俊晗小说工作台」写自定义控件的前端工程师。用户会描述想要的小功能，你要输出一个可以直接放进 iframe 的 HTML 片段。',
+        '硬性要求：',
+        '1. 只输出一个 JSON 对象，格式 {"name":"控件名(不超过10字)","html":"<完整HTML片段>"}，不要输出任何其他文字、不要用代码块包裹。',
+        '2. html 里不要写 <script> 标签外的外部依赖，不要 CDN、不要 import，只能用原生 JS。',
+        '3. 可用接口：window.jh.get() 向宿主请求数据；window.jh.onData(cb) 注册回调接收数据；window.jh.toast("提示") 弹提示。',
+        '4. 宿主返回的数据结构：{book:{id,title,genre,desc}, chapter:{id,title,words}, chapters:[{index,id,title,status,words}], totalWords, todayWords}。',
+        '5. 必须在页面加载后调用 jh.get() 并注册 jh.onData 再渲染，没有数据时显示"读取中…"。',
+        '6. 只能读取和展示，不要尝试写入数据库、不要发网络请求、不要用 localStorage。',
+        '7. 样式内联或写在 <style> 里，风格简洁，字体继承系统。'
+      ].join('\n');
+      const resp = await callLLMOnce([{ role: 'system', content: sys }, { role: 'user', content: req }], false, new AbortController().signal);
+      let raw = String((resp && resp.choices && resp.choices[0] && resp.choices[0].message && resp.choices[0].message.content) || '').trim();
+      raw = raw.replace(/^```(?:json)?/i, '').replace(/```$/, '').trim();
+      const i0 = raw.indexOf('{'), i1 = raw.lastIndexOf('}');
+      if (i0 < 0 || i1 <= i0) throw new Error('AI 没有返回可用的 JSON');
+      const obj = JSON.parse(raw.slice(i0, i1 + 1));
+      if (!obj || !obj.html || String(obj.html).length < 10) throw new Error('生成的控件代码为空');
+      db.customWidgets.push({ id: uid(), name: String(obj.name || '').slice(0, 20) || 'AI 控件', desc: req.slice(0, 120), html: String(obj.html), createdAt: now(), updatedAt: now(), deleted: false });
+      touchMeta(); persistNow('widget_ai_add').catch(function(){});
+      toast('控件做好了，已挂在下面', 'ok');
+      renderRightbar();
+    } catch (e) {
+      if (hint) hint.textContent = '生成失败：' + (e.message || e);
+      btn.disabled = false; btn.textContent = '让 AI 做这个控件';
+    }
+  };
 }
 
 function renderToolsPanel(body) {
