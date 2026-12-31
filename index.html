@@ -1379,7 +1379,7 @@ async function ghFetch(pathname, opts, cfgOverride) {
   const cfg = cfgOverride || getSyncCfg();
   if (!cfg.token) throw new Error('未填写 GitHub 访问令牌 (Token)');
   const controller = new AbortController();
-  const to = setTimeout(() => controller.abort(), (opts && opts.timeout) || 45000);
+  const to = setTimeout(() => controller.abort(), (opts && opts.timeout) || 200000);
   try {
     const headers = { 'Authorization': 'Bearer ' + cfg.token, 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' };
     let body;
@@ -1403,7 +1403,7 @@ async function getRepoDefaultBranch(owner, repo, cfg) {
 async function getRemoteMeta(cfg) {
   const branch = cfg.branch || 'main';
   try {
-    const r = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/db.json?ref=${encodeURIComponent(branch)}`, { timeout: 20000 }, cfg);
+    const r = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/db.json?ref=${encodeURIComponent(branch)}`, { timeout: 30000 }, cfg);
     return { exists: true, sha: r.sha, inlineB64: r.content || '' };
   } catch (e) {
     if (e.status === 404) return { exists: false, sha: null, inlineB64: '' };
@@ -1412,7 +1412,7 @@ async function getRemoteMeta(cfg) {
 }
 async function fetchRemoteByMeta(meta, cfg) {
   if (meta.inlineB64) return { data: JSON.parse(b64DecodeUtf8(meta.inlineB64)), sha: meta.sha, exists: true };
-  const blob = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/git/blobs/${encodeURIComponent(meta.sha)}`, { timeout: 60000 }, cfg);
+  const blob = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/git/blobs/${encodeURIComponent(meta.sha)}`, { timeout: 200000 }, cfg);
   const b64 = (blob && blob.content) || '';
   return { data: JSON.parse(b64DecodeUtf8(b64)), sha: meta.sha, exists: true };
 }
@@ -1426,7 +1426,7 @@ async function writeRemoteDb(dataObj, sha, cfgOverride) {
   const cfg = cfgOverride || getSyncCfg();
   const body = { message: 'sync: 俊晗小说工作台自动同步书稿 ' + new Date().toISOString().slice(11, 19), content: b64EncodeUtf8(JSON.stringify(dataObj)), branch: cfg.branch || 'main' };
   if (sha) body.sha = sha;
-  const r = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/db.json`, { method: 'PUT', json: body, timeout: 60000 }, cfg);
+  const r = await ghFetch(`/repos/${cfg.owner}/${cfg.repo}/contents/data/db.json`, { method: 'PUT', json: body, timeout: 200000 }, cfg);
   try {
     const lk = dataObj && dataObj.settings && dataObj.settings.lock;
     if (lk && lk.hash && cfg.lastLockHash !== lk.hash) {
@@ -1534,7 +1534,7 @@ async function performCloudSync(reason, manual) {
 
         const canSkipDownload = !useRemoteOnly && syncDirty && m.exists && m.sha === cfgNow.lastSha;
         if (m.exists && !canSkipDownload) {
-          setSyncStatusText(syncDirty ? '正在拉取云端改动并合并…' : '正在拉取云端最新书稿…');
+          setSyncStatusText(syncDirty ? '正在拉取云端改动并合并…（书稿约 1.3MB，网速慢时要等一会儿）' : '正在拉取云端最新书稿…（书稿约 1.3MB，网速慢时要等一会儿）');
           const full = await fetchRemoteByMeta(m, cfgNow);
           remoteData = full.data; remoteSha = full.sha;
         }
@@ -1629,17 +1629,17 @@ function scheduleCloudSync(reason) {
   clearTimeout(syncRetryTimer);
   const t = Date.now();
   if (!syncFirstDirtyAt) syncFirstDirtyAt = t;
-  // 停笔 1.8 秒即推；若一直连续打字不停，最多攒 6 秒也强制推一次
+  // 停笔 3 秒即推；若一直连续打字不停，最多攒 10 秒也强制推一次（GitHub 上传慢，间隔别太密，免得请求叠在一起）
   clearTimeout(syncTimer);
   syncTimer = setTimeout(() => {
     clearTimeout(syncMaxWaitTimer); syncMaxWaitTimer = null;
     performCloudSync('auto', false);
-  }, 1800);
+  }, 3000);
   if (!syncMaxWaitTimer) {
     syncMaxWaitTimer = setTimeout(() => {
       clearTimeout(syncTimer); syncTimer = null; syncMaxWaitTimer = null;
       performCloudSync('auto', false);
-    }, Math.max(1000, 6000 - (t - syncFirstDirtyAt)));
+    }, Math.max(2000, 10000 - (t - syncFirstDirtyAt)));
   }
 }
 function startSyncPolling() {
