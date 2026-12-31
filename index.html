@@ -1360,6 +1360,15 @@ function preserveLiveEditorInto(targetDb) {
   return kept;
 }
 
+function commitMergedDbSafely(mergedNext) {
+  const liveNow = db || mergedNext;
+  const nextDb = mergeDB(liveNow, mergedNext);
+  preserveLiveEditorInto(nextDb);
+  db = nextDb;
+  let hasDelta = false;
+  try { hasDelta = syncContentKey(nextDb) !== syncContentKey(mergeDB(mergedNext, mergedNext)); } catch (e) { hasDelta = true; }
+  return hasDelta;
+}
 async function performCloudSync(reason, manual) {
   if (!syncConfigured()) { setSyncStatusText('未开启云同步 · 本地已自动保存'); return false; }
   if (syncInFlight) return false; // 并发轮询只跳过，不伪造脏标记
@@ -1434,27 +1443,25 @@ async function performCloudSync(reason, manual) {
           if (contentDiffers) { merged.meta = merged.meta || {}; merged.meta.updatedAt = Math.max(merged.meta.updatedAt || 0, now()); }
           setSyncStatusText('正在上传书稿到云端…');
           const newSha = await writeRemoteDb(merged, remoteSha, cfgNow);
-          const keepCopy = JSON.parse(JSON.stringify(merged));
-          const hadMore = preserveLiveEditorInto(keepCopy);
-          db = merged;
-          if (hadMore) { applyLiveTo(db); }
+          const hadMore = commitMergedDbSafely(merged);
           syncDirty = !!hadMore;
           cfgNow.lastSha = newSha; cfgNow.lastSyncAt = now(); saveSyncCfg(cfgNow);
           await flushIDBNow();
           scheduleDiskSave();
-          setSyncStatusText(syncDirty ? ('已同步，刚输入的新字随后补传 ' + fmtClock(cfgNow.lastSyncAt)) : ('云端已同步 ' + fmtClock(cfgNow.lastSyncAt)));
+          if (syncDirty && typeof scheduleCloudSync === 'function') scheduleCloudSync('sync_delta_push');
+          setSyncStatusText(syncDirty ? ('已同步，刚输入的新内容随后补传 ' + fmtClock(cfgNow.lastSyncAt)) : ('云端已同步 ' + fmtClock(cfgNow.lastSyncAt)));
           resetUiAfterRemoteReplace();
           if (typeof refreshAfterExternalSync === 'function' && (useRemoteOnly || !syncDirty)) { try { refreshAfterExternalSync(); } catch (e) {} }
           if (typeof renderSyncBanner === 'function') { try { renderSyncBanner(); } catch (e) {} }
           syncSucceeded = true;
           return true;
         } else {
-          const keptLive = applyLiveTo(merged);
-          db = merged;
+          const keptLive = commitMergedDbSafely(merged);
           await flushIDBNow();
           scheduleDiskSave();
           cfgNow.lastSha = remoteSha || cfgNow.lastSha; cfgNow.lastSyncAt = now(); saveSyncCfg(cfgNow);
-          syncDirty = keptLive;
+          syncDirty = !!keptLive;
+          if (syncDirty && typeof scheduleCloudSync === 'function') scheduleCloudSync('sync_delta_pull');
           finishUi(syncDirty ? '已合并云端改动，正在补传新字…' : ('云端已同步 ' + fmtClock(cfgNow.lastSyncAt)));
           syncSucceeded = true;
           return true;
@@ -1587,7 +1594,7 @@ async function setupGithubSyncFull(opts, progressFn) {
   for (let attempt = 0; attempt < 3; attempt++) {
     const rem = await readRemoteDb(cfgNew);
     const merged = rem.exists ? mergeDB(db, rem.data) : db;
-    try { const sha = await writeRemoteDb(merged, rem.sha, cfgNew); cfgNew.lastSha = sha; cfgNew.lastSyncAt = now(); saveSyncCfg(cfgNew); db = merged; break; }
+    try { const sha = await writeRemoteDb(merged, rem.sha, cfgNew); cfgNew.lastSha = sha; cfgNew.lastSyncAt = now(); saveSyncCfg(cfgNew); commitMergedDbSafely(merged); break; }
     catch (e) { if ((e.status === 409 || e.status === 422) && attempt < 2) { await new Promise(r => setTimeout(r, 1500)); continue; } throw e; }
   }
 
@@ -3996,7 +4003,7 @@ async function sendAiMessage(rawText, presetMode) {
     const allReasoningText = allReasoningParts.join('\n\n──────── 下一轮思考 ────────\n\n').trim();
     const aiMsg = { id: uid(), convId: conv.id, role: 'assistant', content: finalText, actions: turnActions, actionStatus: turnActions.length ? 'pending' : 'none', toolTrace: toolTrace.slice(0, 40), reasoning: allReasoningText, reasoningSeconds: totalReasoningSec, usage: { in: totIn, out: totOut }, createdAt: now(), updatedAt: now() };
     db.aiMessages.push(aiMsg);
-    conv.updatedAt = now(); touchMeta();
+    const liveConvObj = db.aiConversations.find(c => c.id === conv.id); if (liveConvObj) liveConvObj.updatedAt = now(); conv.updatedAt = now(); touchMeta();
     persistNow('ai_reply');
   } catch (e) {
     recordAiUsage(totIn, totOut);
@@ -6545,3 +6552,4 @@ if (typeof refreshDynamicManifest === "function") { refreshDynamicManifest(); se
 <!-- sk_deep_think_toggle_done -->
 <!-- sk_ui3_bugs_fixed_done -->
 <!-- sk_deep_audit_fix_done -->
+<!-- sk_sync_no_clobber_done -->
