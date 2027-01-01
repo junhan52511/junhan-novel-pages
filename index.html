@@ -1941,8 +1941,10 @@ function makeSyncPackString(login, dataRepo, branch, pagesUrl, token) {
 }
 function makeSyncMagicLink(pagesUrl, packStr) {
   const b64url = packStr.replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
-  const base = pagesUrl || 'https://junhan52511.github.io/junhan-novel-pages/';
-  return base.replace(/#.*$/, '') + '#pack=' + b64url;
+  let base = (pagesUrl || 'https://junhan52511.github.io/junhan-novel-pages/').replace(/#.*$/, '');
+  // 加时间戳绕开 CDN 旧缓存；fresh=1 表示"以云端为准"，新设备/手机第一次接入时用它覆盖本机示例库
+  if (base.indexOf('?') === -1) base += '?v=' + Date.now().toString(36);
+  return base + '#pack=' + b64url + '&fresh=1';
 }
 function parseSyncPackString(str) {
   let s = String(str || '').trim();
@@ -1981,6 +1983,9 @@ function applyHashPackIfAny() {
     if (__lastAppliedHashPack === hashStr) return true; // 同一链接本次页面只处理一次；保留 #pack 便于添加到主屏幕后自动生效
     __lastAppliedHashPack = hashStr;
     const pack = parseSyncPackString(decodeURIComponent(hm[1]));
+    // 链接带 fresh=1：新设备/手机首次接入，一律以云端为准，把本机那份老副本整份替换掉，
+    // 避免旧副本（比如早就删掉的旧书）被并集带回云端。
+    if (/[#&]fresh=1/.test(hashStr)) { window.__USE_REMOTE_ON_FIRST_PULL__ = true; try { localStorage.setItem('jh_fresh_demo', '1'); } catch (e) {} }
     const c = getSyncCfg();
     saveSyncCfg(Object.assign({}, c, { token: pack.token, owner: pack.owner, repo: pack.repo, branch: pack.branch || 'main', pagesUrl: pack.pagesUrl || c.pagesUrl || '', autoSync: true, lastSha: '' }));
     if (window.__FRESH_DEMO_DB__) window.__USE_REMOTE_ON_FIRST_PULL__ = true;
